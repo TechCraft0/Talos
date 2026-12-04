@@ -1,0 +1,16 @@
+[package]
+name = "talos_viz"
+description = "Rerun-based real-time visualization for Talos v0.2 sensor streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talos-core.workspace = true
+talos-msgs.workspace = true
+anyhow = "1"
+ctrlc = { version = "3.5.3", features = ["termination"] }
+libc = "0.2"
+rerun = { version = "0.28.2", default-features = false, features = ["sdk"] }

@@ -1,0 +1,25 @@
+# Talos v0.2 one-command Livox bag visualization.
+#
+#   talos launch config/launch_bag.toml
+#
+# `talos_viz` opens a local Rerun Viewer by default. Install a matching viewer with:
+#   cargo install rerun-cli --version 0.28.2 --locked
+# If the Viewer is unavailable, talos_viz falls back to talos_viz_fallback.rrd.
+#
+# The bag path is relative to the directory where `talos launch` is executed.
+
+shutdown_grace_ms = 5000
+
+[[nodes]]
+name = "bag_player"
+command = "bag_player"
+args = [
+    "--bag",
+    "data/extracted/livox_ros1/rosbag2_2023_03_09-13_46_54.bag",
+    "--loop",
+]
+
+[[nodes]]
+name = "talos_viz"
+command = "talos_viz"
+args = ["--img-scale", "0.5"]

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/talos-msgs",
+    "crates/talos-core",
+    "crates/talos-cli",
+    "examples/sensor_sim",
+    "examples/algo_sim",
+    "examples/bag_player",
+    "examples/talos_viz",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+iceoryx2 = { version = "0.10.1", default-features = false, features = ["std"] }
+talos-msgs = { path = "crates/talos-msgs" }
+talos-core = { path = "crates/talos-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

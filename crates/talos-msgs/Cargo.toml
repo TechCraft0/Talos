@@ -1,0 +1,12 @@
+[package]
+name = "talos-msgs"
+description = "Zero-copy #[repr(C)] message definitions for Talos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Only the ZeroCopySend derive/trait are needed here; internal iceoryx2 logging is wired
+# upstream (talos-core) via the `tracing` feature instead of the console logger.
+iceoryx2.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "sensor_sim"
+description = "Simulated sensor node: 100Hz IMU + 30Hz camera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talos-msgs.workspace = true
+talos-core.workspace = true
+libc = "0.2"

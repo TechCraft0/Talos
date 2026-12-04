@@ -1,0 +1,6 @@
+/data/
+/target/
+*.rrd
+*.rbl
+*.mcap
+*.bag
