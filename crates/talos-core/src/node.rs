@@ -9,6 +9,10 @@ use iceoryx2::port::notifier::Notifier;
 use iceoryx2::port::subscriber::Subscriber;
 use iceoryx2::prelude::NodeName;
 use iceoryx2::prelude::*;
+use iceoryx2::service::builder::event::{EventOpenError, EventOpenOrCreateError};
+use iceoryx2::service::builder::publish_subscribe::{
+    PublishSubscribeOpenError, PublishSubscribeOpenOrCreateError,
+};
 use iceoryx2::service::ipc;
 use iceoryx2::service::service_name::ServiceName;
 use iceoryx2::waitset::{WaitSet, WaitSetAttachmentId, WaitSetBuilder, WaitSetGuard};
@@ -31,6 +35,13 @@ const NOTIFY_PREFIX: &str = "talos-notify/";
 const MAX_PUBLISHERS: usize = 8;
 /// Room for one subscriber per algorithm node plus diagnostics such as `talos hz`.
 const MAX_SUBSCRIBERS: usize = 8;
+/// Several processes calling `open_or_create` for the same topic at the same time can hit
+/// iceoryx2's 1 s internal creation timeout while the service is being created/removed
+/// repeatedly (`SystemInFlux`, `DoesNotExist`, `IsMarkedForDestruction`). Retry those
+/// transient states with a short exponential backoff before surfacing the error.
+const OPEN_OR_CREATE_ATTEMPTS: usize = 5;
+const OPEN_OR_CREATE_BACKOFF: Duration = Duration::from_millis(50);
+const OPEN_OR_CREATE_MAX_BACKOFF: Duration = Duration::from_millis(400);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_HANDLER: OnceLock<core::result::Result<(), ctrlc::Error>> = OnceLock::new();
@@ -88,19 +99,23 @@ impl Node {
         T: ZeroCopySend + Debug + 'static,
     {
         let service_name = service_name_for(topic)?;
-        let service = self
-            .node
-            .service_builder(&service_name)
-            .publish_subscribe::<T>()
-            .max_publishers(MAX_PUBLISHERS)
-            .max_subscribers(MAX_SUBSCRIBERS)
-            .subscriber_max_buffer_size(qos.queue_depth())
-            .enable_safe_overflow(qos.overwrites_oldest())
-            .open_or_create()
-            .map_err(|e| Error::PubSubService {
-                topic: topic.to_owned(),
-                source: e,
-            })?;
+        let service = retry_transient(
+            || {
+                self.node
+                    .service_builder(&service_name)
+                    .publish_subscribe::<T>()
+                    .max_publishers(MAX_PUBLISHERS)
+                    .max_subscribers(MAX_SUBSCRIBERS)
+                    .subscriber_max_buffer_size(qos.queue_depth())
+                    .enable_safe_overflow(qos.overwrites_oldest())
+                    .open_or_create()
+            },
+            is_transient_pub_sub,
+        )
+        .map_err(|e| Error::PubSubService {
+            topic: topic.to_owned(),
+            source: e,
+        })?;
         // Never let a slow subscriber stall the publisher thread.
         let publisher = service
             .publisher_builder()
@@ -116,15 +131,14 @@ impl Node {
 
     fn create_notifier(&self, topic: &str) -> Result<Notifier<ipc::Service>> {
         let name = notification_service_name(topic)?;
-        let event = self
-            .node
-            .service_builder(&name)
-            .event()
-            .open_or_create()
-            .map_err(|e| Error::NotificationService {
-                topic: topic.to_owned(),
-                source: e,
-            })?;
+        let event = retry_transient(
+            || self.node.service_builder(&name).event().open_or_create(),
+            is_transient_event,
+        )
+        .map_err(|e| Error::NotificationService {
+            topic: topic.to_owned(),
+            source: e,
+        })?;
         event
             .notifier_builder()
             .create()
@@ -142,19 +156,23 @@ impl Node {
         F: FnMut(&T) + 'static,
     {
         let service_name = service_name_for(topic)?;
-        let service = self
-            .node
-            .service_builder(&service_name)
-            .publish_subscribe::<T>()
-            .max_publishers(MAX_PUBLISHERS)
-            .max_subscribers(MAX_SUBSCRIBERS)
-            .subscriber_max_buffer_size(qos.queue_depth())
-            .enable_safe_overflow(qos.overwrites_oldest())
-            .open_or_create()
-            .map_err(|e| Error::PubSubService {
-                topic: topic.to_owned(),
-                source: e,
-            })?;
+        let service = retry_transient(
+            || {
+                self.node
+                    .service_builder(&service_name)
+                    .publish_subscribe::<T>()
+                    .max_publishers(MAX_PUBLISHERS)
+                    .max_subscribers(MAX_SUBSCRIBERS)
+                    .subscriber_max_buffer_size(qos.queue_depth())
+                    .enable_safe_overflow(qos.overwrites_oldest())
+                    .open_or_create()
+            },
+            is_transient_pub_sub,
+        )
+        .map_err(|e| Error::PubSubService {
+            topic: topic.to_owned(),
+            source: e,
+        })?;
         let subscriber = service
             .subscriber_builder()
             .buffer_size(qos.queue_depth())
@@ -164,15 +182,19 @@ impl Node {
                 source: e,
             })?;
         let event_name = notification_service_name(topic)?;
-        let event_service = self
-            .node
-            .service_builder(&event_name)
-            .event()
-            .open_or_create()
-            .map_err(|e| Error::NotificationService {
-                topic: topic.to_owned(),
-                source: e,
-            })?;
+        let event_service = retry_transient(
+            || {
+                self.node
+                    .service_builder(&event_name)
+                    .event()
+                    .open_or_create()
+            },
+            is_transient_event,
+        )
+        .map_err(|e| Error::NotificationService {
+            topic: topic.to_owned(),
+            source: e,
+        })?;
         let listener =
             event_service
                 .listener_builder()
@@ -478,4 +500,129 @@ fn notification_service_name(topic: &str) -> Result<ServiceName> {
         topic: topic.to_owned(),
         source: e,
     })
+}
+
+/// Retries `open_or_create` while it reports a transient creation race, with a short
+/// exponential backoff. Non-transient errors (permissions, type mismatch, ...) are returned
+/// immediately so misconfiguration is not hidden behind a delay.
+fn retry_transient<T, E>(
+    mut open: impl FnMut() -> core::result::Result<T, E>,
+    is_transient: impl Fn(&E) -> bool,
+) -> core::result::Result<T, E>
+where
+    E: core::fmt::Debug,
+{
+    let mut delay = OPEN_OR_CREATE_BACKOFF;
+    for attempt in 1..=OPEN_OR_CREATE_ATTEMPTS {
+        match open() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attempt == OPEN_OR_CREATE_ATTEMPTS || !is_transient(&error) {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    attempt,
+                    ?error,
+                    "retrying transient service open_or_create failure"
+                );
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(OPEN_OR_CREATE_MAX_BACKOFF);
+            }
+        }
+    }
+    unreachable!("the retry loop always returns")
+}
+
+fn is_transient_pub_sub(error: &PublishSubscribeOpenOrCreateError) -> bool {
+    matches!(
+        error,
+        PublishSubscribeOpenOrCreateError::SystemInFlux
+            | PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
+                PublishSubscribeOpenError::DoesNotExist
+                    | PublishSubscribeOpenError::HangsInCreation
+                    | PublishSubscribeOpenError::IsMarkedForDestruction,
+            )
+    )
+}
+
+fn is_transient_event(error: &EventOpenOrCreateError) -> bool {
+    matches!(
+        error,
+        EventOpenOrCreateError::SystemInFlux
+            | EventOpenOrCreateError::EventOpenError(
+                EventOpenError::DoesNotExist
+                    | EventOpenError::HangsInCreation
+                    | EventOpenError::IsMarkedForDestruction,
+            )
+    )
+}
+
+/// Returns the payload type name of the publish-subscribe service on `topic`, if one is
+/// currently advertised.
+///
+/// Diagnostics use this to auto-detect whether a topic carries `Image640x480` vs
+/// `Image2448x2048` or `PointCloud24k` vs `PointCloud64k` without creating a service
+/// with the wrong payload type. Returns `None` when the topic does not exist or the name is
+/// invalid.
+pub fn payload_type_name(topic: &str) -> Option<String> {
+    let name = topic.strip_prefix('/').unwrap_or(topic);
+    let service_name = ServiceName::new(name).ok()?;
+    let details = ipc::Service::details(
+        &service_name,
+        Config::global_config(),
+        MessagingPattern::PublishSubscribe,
+    )
+    .ok()??;
+    Some(
+        details
+            .static_details
+            .publish_subscribe()
+            .message_type_details()
+            .payload
+            .type_name()
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_transient_retries_then_succeeds() {
+        let mut attempts = 0;
+        let result: core::result::Result<u32, PublishSubscribeOpenOrCreateError> = retry_transient(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(PublishSubscribeOpenOrCreateError::SystemInFlux)
+                } else {
+                    Ok(42)
+                }
+            },
+            is_transient_pub_sub,
+        );
+
+        assert_eq!(result.expect("third attempt succeeds"), 42);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retry_transient_does_not_retry_permanent_errors() {
+        let mut attempts = 0;
+        let result: core::result::Result<(), PublishSubscribeOpenOrCreateError> = retry_transient(
+            || {
+                attempts += 1;
+                Err(
+                    PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
+                        PublishSubscribeOpenError::IncompatibleTypes,
+                    ),
+                )
+            },
+            is_transient_pub_sub,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
 }

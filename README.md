@@ -36,7 +36,7 @@ crates/
 examples/
   sensor_sim/     100 Hz IMU + 30 Hz 640x480 camera simulator
   algo_sim/       latency statistics + /cmd/vel control publisher
-  bag_player/     Livox ROS 1 bag replay (IMU 170 Hz, image 2 Hz, LiDAR 10 Hz)
+  bag_player/     Livox and M2DGR ROS 1 bag replay (IMU, image, LiDAR)
   talos_viz/      Rerun 3D point cloud / 2D camera / IMU scalar charts
 docker/           Ubuntu 22.04 real-time simulation image
 config/           launch.toml, launch_bag.toml
@@ -146,6 +146,8 @@ Rerun Viewer by default; use `--rrd <path>` for headless recordings:
 talos_viz --rrd /tmp/talos.rrd --img-scale 0.5
 ```
 
+If the Viewer cannot be started, `talos_viz` falls back to `talos_viz_fallback.rrd`.
+
 Install a matching Viewer (0.28.2) with:
 
 ```bash
@@ -154,7 +156,25 @@ pipx install rerun-sdk==0.28.2
 cargo install rerun-cli --version 0.28.2 --locked
 ```
 
-If the Viewer cannot be started, `talos_viz` falls back to `talos_viz_fallback.rrd`.
+### M2DGR bag playback
+
+The M2DGR sequences (Velodyne + JPEG cameras) use different topic names and payload sizes.
+`bag_player` accepts source-topic overrides and selects the Talos payload type from the
+first frame:
+
+```bash
+./target/release/bag_player --bag data/m2dgr/door_02.bag \
+  --imu-topic /camera/imu \
+  --image-topic /camera/color/image_raw/compressed \
+  --cloud-topic /velodyne_points
+```
+
+- `/camera/imu` (191 Hz) -> `/sensor/imu` (`ImuMsg`)
+- 640x480 JPEG `CompressedImage` -> `/sensor/cam_front` (`Image640x480`)
+- `/velodyne_points` (~49k points, 10 Hz) -> `/sensor/lidar` (`PointCloud64k`)
+
+`talos hz` and `talos_viz` auto-detect `Image640x480` and `PointCloud64k`, so the same
+`talos list` / `talos hz` / `talos_viz --rrd` workflow works without extra flags.
 
 ### Inspection commands
 
@@ -162,8 +182,8 @@ If the Viewer cannot be started, `talos_viz` falls back to `talos_viz_fallback.r
 talos list                         # active iceoryx2 services
 talos list --all                   # include internal talos-notify/* event services
 talos hz /sensor/imu               # auto-detect payload type
-talos hz /sensor/cam_front         # Image2448x2048
-talos hz /sensor/lidar             # PointCloud24k
+talos hz /sensor/cam_front         # Image640x480 / Image2448x2048 (auto)
+talos hz /sensor/lidar             # PointCloud24k / PointCloud64k (auto)
 talos hz /cmd/vel --type twist
 ```
 
@@ -184,7 +204,7 @@ write bursts and do not reflect the real 200 Hz stream. Published Talos frames c
 
 ## Tests
 
-The workspace currently has 25 tests:
+The workspace currently has 38 tests:
 
 ```bash
 cargo test --workspace
@@ -193,7 +213,7 @@ cargo fmt --all -- --check
 ```
 
 - `talos-msgs`: C layout, size/offset and `ZeroCopySend`/`IceoryxSend` bounds for all
-  messages, including the 15 MiB image and 24k-point cloud.
+  messages, including the 15 MiB image, 24k-point and 64k-point clouds.
 - `talos-core`: single-process QoS/timer/loan paths and cross-process SIGINT/SIGTERM +
   `/dev/shm` cleanup.
 - Examples: timer/CLI/statistics helpers.

@@ -113,6 +113,35 @@ impl fmt::Debug for PointCloud24k {
     }
 }
 
+/// Fixed-capacity LiDAR frame for the M2DGR Velodyne bags (up to 51,730 points per frame,
+/// 65,536 capacity, ~1 MiB).
+///
+/// This is the lossless counterpart of [`PointCloud24k`] for datasets whose scans exceed
+/// 24k points. `count` is the number of valid entries at the front of `points`.
+#[repr(C)]
+#[derive(ZeroCopySend)]
+#[type_name("talos_msgs/PointCloud64k")]
+pub struct PointCloud64k {
+    pub header: MsgHeader,
+    pub count: u32,
+    pub points: [PointXYZI; Self::MAX_POINTS],
+}
+
+impl PointCloud64k {
+    pub const MAX_POINTS: usize = 65_536;
+    pub const POINT_BYTES: usize = 16;
+}
+
+impl fmt::Debug for PointCloud64k {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PointCloud64k")
+            .field("header", &self.header)
+            .field("count", &self.count)
+            .field("capacity", &Self::MAX_POINTS)
+            .finish()
+    }
+}
+
 /// Raw 2448x2048x3 camera frame (~15MB) from the Livox bag.
 ///
 /// The image lives in shared memory. Never instantiate this type on the stack or pass it
@@ -174,6 +203,7 @@ mod tests {
         assert_loanable::<Image640x480>();
         assert_loanable::<PointXYZI>();
         assert_loanable::<PointCloud24k>();
+        assert_loanable::<PointCloud64k>();
         assert_loanable::<Image2448x2048>();
     }
 
@@ -238,6 +268,16 @@ mod tests {
     }
 
     #[test]
+    fn point_cloud_64k_has_c_layout() {
+        assert_eq!(align_of::<PointCloud64k>(), 8);
+        assert_eq!(size_of::<PointCloud64k>(), 1_048_600);
+        assert_eq!(offset_of!(PointCloud64k, header), 0);
+        assert_eq!(offset_of!(PointCloud64k, count), 16);
+        assert_eq!(offset_of!(PointCloud64k, points), 20);
+        assert_eq!(PointCloud64k::MAX_POINTS, 65_536);
+    }
+
+    #[test]
     fn image_2448_has_c_layout_and_expected_bandwidth() {
         assert_eq!(Image2448x2048::DATA_LEN, 2448 * 2048 * 3);
         assert_eq!(align_of::<Image2448x2048>(), 8);
@@ -260,6 +300,7 @@ mod tests {
             assert_eq!(Image640x480::type_name(), "talos_msgs/Image640x480");
             assert_eq!(PointXYZI::type_name(), "talos_msgs/PointXYZI");
             assert_eq!(PointCloud24k::type_name(), "talos_msgs/PointCloud24k");
+            assert_eq!(PointCloud64k::type_name(), "talos_msgs/PointCloud64k");
             assert_eq!(Image2448x2048::type_name(), "talos_msgs/Image2448x2048");
         }
     }

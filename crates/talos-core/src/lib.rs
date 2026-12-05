@@ -9,6 +9,6 @@ pub mod publisher;
 pub mod qos;
 
 pub use error::{Error, Result};
-pub use node::{shutdown_requested, Node};
+pub use node::{payload_type_name, shutdown_requested, Node};
 pub use publisher::{Publisher, Sample, UninitSample};
 pub use qos::Qos;

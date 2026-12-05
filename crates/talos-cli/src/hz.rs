@@ -10,7 +10,7 @@ use iceoryx2::config::Config;
 use iceoryx2::prelude::{MessagingPattern, ServiceName, ZeroCopySend};
 use iceoryx2::service::{ipc, Service as _, ServiceDetails};
 use talos_core::{Node, Qos};
-use talos_msgs::{Image2448x2048, Image640x480, ImuMsg, PointCloud24k, TwistCmd};
+use talos_msgs::{Image2448x2048, Image640x480, ImuMsg, PointCloud24k, PointCloud64k, TwistCmd};
 
 const REPORT_PERIOD: Duration = Duration::from_secs(1);
 const MAX_INTERVALS: usize = 512;
@@ -39,9 +39,13 @@ pub fn run(topic: &str, requested: Option<&str>) -> Result<()> {
         "image" => run_typed::<Image640x480>(topic, Qos::Sensor),
         "image2448" | "camera" => run_typed::<Image2448x2048>(topic, Qos::Sensor),
         "lidar" | "pointcloud" => run_typed::<PointCloud24k>(topic, Qos::Sensor),
+        "lidar64" | "pointcloud64" => run_typed::<PointCloud64k>(topic, Qos::Sensor),
         "twist" => run_typed::<TwistCmd>(topic, Qos::Reliable),
         other => {
-            bail!("unknown message type `{other}`; expected imu, image, image2448, lidar or twist")
+            bail!(
+                "unknown message type `{other}`; expected imu, image, image2448, lidar, \
+                 lidar64 or twist"
+            )
         }
     }
 }
@@ -59,9 +63,11 @@ fn detect_kind(details: &ServiceDetails<ipc::Service>) -> Result<&'static str> {
         "talos_msgs/Image640x480" => Ok("image"),
         "talos_msgs/Image2448x2048" => Ok("image2448"),
         "talos_msgs/PointCloud24k" => Ok("lidar"),
+        "talos_msgs/PointCloud64k" => Ok("lidar64"),
         "talos_msgs/TwistCmd" => Ok("twist"),
         other => bail!(
-            "topic payload type `{other}` is not supported by talos hz;              pass --type imu|image|image2448|lidar|twist explicitly"
+            "topic payload type `{other}` is not supported by talos hz; \
+             pass --type imu|image|image2448|lidar|lidar64|twist explicitly"
         ),
     }
 }

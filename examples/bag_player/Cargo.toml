@@ -13,3 +13,4 @@ talos-msgs.workspace = true
 anyhow = "1"
 ctrlc = { version = "3.5.3", features = ["termination"] }
 libc = "0.2"
+zune-jpeg = "0.5"

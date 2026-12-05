@@ -27,6 +27,7 @@ hz types:
   image      talos_msgs/Image640x480
   image2448  talos_msgs/Image2448x2048
   lidar      talos_msgs/PointCloud24k
+  lidar64    talos_msgs/PointCloud64k
   twist      talos_msgs/TwistCmd";
 
 fn main() -> ExitCode {
@@ -74,7 +75,7 @@ fn run() -> Result<()> {
             while let Some(arg) = args.next() {
                 if arg == "--type" || arg == "-t" {
                     let Some(value) = args.next() else {
-                        bail!("`--type` requires one of: imu, image, twist");
+                        bail!("`--type` requires one of: imu, image, image2448, lidar, lidar64, twist");
                     };
                     kind = Some(value);
                 } else if let Some(value) = arg.strip_prefix("--type=") {

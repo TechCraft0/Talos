@@ -15,11 +15,11 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use talos_core::{Node, Qos};
-use talos_msgs::{Image2448x2048, ImuMsg, PointCloud24k};
+use talos_core::{payload_type_name, Node, Qos};
+use talos_msgs::{Image2448x2048, Image640x480, ImuMsg, PointCloud24k, PointCloud64k, PointXYZI};
 
 use rerun::{Color, Image, Points3D, RecordingStream, RecordingStreamBuilder, Scalars};
 
@@ -106,6 +106,21 @@ fn parse_scale(value: &str) -> Result<f64> {
     Ok(scale)
 }
 
+/// Waits until a publish-subscribe service appears on `topic` and returns its payload type
+/// name. Returns `None` when no publisher showed up within `timeout`.
+fn wait_for_payload(topic: &str, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(name) = payload_type_name(topic) {
+            return Some(name);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn run(options: Options) -> Result<()> {
     let recording = open_recording(&options)?;
 
@@ -123,29 +138,67 @@ fn run(options: Options) -> Result<()> {
     let camera_rec = recording.clone();
     let camera_start = Arc::clone(&start_ns);
     let img_scale = options.img_scale;
-    node.create_subscriber::<Image2448x2048, _>(
-        CAMERA_TOPIC,
-        Qos::Sensor,
-        move |msg: &Image2448x2048| {
-            log_camera(&camera_rec, &camera_start, msg, img_scale);
-        },
-    )
-    .map_err(|error| anyhow!("failed to subscribe to {CAMERA_TOPIC}: {error}"))?;
+    let mut subscribed = Vec::new();
+    match wait_for_payload(CAMERA_TOPIC, Duration::from_secs(10)) {
+        Some(name) if name == "talos_msgs/Image640x480" => {
+            node.create_subscriber::<Image640x480, _>(
+                CAMERA_TOPIC,
+                Qos::Sensor,
+                move |msg: &Image640x480| {
+                    log_camera_640(&camera_rec, &camera_start, msg, img_scale);
+                },
+            )
+            .map_err(|error| anyhow!("failed to subscribe to {CAMERA_TOPIC}: {error}"))?;
+            subscribed.push(format!("{CAMERA_TOPIC} ({name})"));
+        }
+        Some(name) if name == "talos_msgs/Image2448x2048" => {
+            node.create_subscriber::<Image2448x2048, _>(
+                CAMERA_TOPIC,
+                Qos::Sensor,
+                move |msg: &Image2448x2048| {
+                    log_camera(&camera_rec, &camera_start, msg, img_scale);
+                },
+            )
+            .map_err(|error| anyhow!("failed to subscribe to {CAMERA_TOPIC}: {error}"))?;
+            subscribed.push(format!("{CAMERA_TOPIC} ({name})"));
+        }
+        Some(name) => bail!("unsupported camera payload type `{name}` on {CAMERA_TOPIC}"),
+        None => println!("talos_viz: no active publisher on {CAMERA_TOPIC}; skipping camera"),
+    }
 
     let lidar_rec = recording.clone();
     let lidar_start = Arc::clone(&start_ns);
-    node.create_subscriber::<PointCloud24k, _>(
-        LIDAR_TOPIC,
-        Qos::Sensor,
-        move |msg: &PointCloud24k| {
-            log_lidar(&lidar_rec, &lidar_start, msg);
-        },
-    )
-    .map_err(|error| anyhow!("failed to subscribe to {LIDAR_TOPIC}: {error}"))?;
+    match wait_for_payload(LIDAR_TOPIC, Duration::from_secs(10)) {
+        Some(name) if name == "talos_msgs/PointCloud24k" => {
+            node.create_subscriber::<PointCloud24k, _>(
+                LIDAR_TOPIC,
+                Qos::Sensor,
+                move |msg: &PointCloud24k| {
+                    log_lidar(&lidar_rec, &lidar_start, msg);
+                },
+            )
+            .map_err(|error| anyhow!("failed to subscribe to {LIDAR_TOPIC}: {error}"))?;
+            subscribed.push(format!("{LIDAR_TOPIC} ({name})"));
+        }
+        Some(name) if name == "talos_msgs/PointCloud64k" => {
+            node.create_subscriber::<PointCloud64k, _>(
+                LIDAR_TOPIC,
+                Qos::Sensor,
+                move |msg: &PointCloud64k| {
+                    log_lidar_64k(&lidar_rec, &lidar_start, msg);
+                },
+            )
+            .map_err(|error| anyhow!("failed to subscribe to {LIDAR_TOPIC}: {error}"))?;
+            subscribed.push(format!("{LIDAR_TOPIC} ({name})"));
+        }
+        Some(name) => bail!("unsupported lidar payload type `{name}` on {LIDAR_TOPIC}"),
+        None => println!("talos_viz: no active publisher on {LIDAR_TOPIC}; skipping lidar"),
+    }
 
+    subscribed.push(format!("{IMU_TOPIC} (talos_msgs/ImuMsg)"));
     println!(
-        "talos_viz: subscribed to {IMU_TOPIC}, {CAMERA_TOPIC}, {LIDAR_TOPIC} \
-         (img-scale={img_scale:.2}, Ctrl+C to stop)"
+        "talos_viz: subscribed to {} (img-scale={img_scale:.2}, Ctrl+C to stop)",
+        subscribed.join(", ")
     );
 
     let spin_result = node.spin();
@@ -277,8 +330,45 @@ fn log_camera(
     msg: &Image2448x2048,
     scale: f64,
 ) {
-    let (width, height, pixels) = bgr_to_rgb(&msg.data, msg.width, msg.height, scale);
-    recording.set_time_sequence("time_ms", timeline_ms(start, msg.header.timestamp_ns));
+    let bgr = msg.encoding != Image2448x2048::ENCODING_RGB8;
+    let (width, height, pixels) = to_rgb24(&msg.data, msg.width, msg.height, scale, bgr);
+    log_image(
+        recording,
+        start,
+        msg.header.timestamp_ns,
+        width,
+        height,
+        pixels,
+    );
+}
+
+fn log_camera_640(
+    recording: &RecordingStream,
+    start: &OnceLock<u64>,
+    msg: &Image640x480,
+    scale: f64,
+) {
+    // Image640x480 has no encoding field; the Talos convention is RGB8.
+    let (width, height, pixels) = to_rgb24(&msg.data, msg.width, msg.height, scale, false);
+    log_image(
+        recording,
+        start,
+        msg.header.timestamp_ns,
+        width,
+        height,
+        pixels,
+    );
+}
+
+fn log_image(
+    recording: &RecordingStream,
+    start: &OnceLock<u64>,
+    timestamp_ns: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) {
+    recording.set_time_sequence("time_ms", timeline_ms(start, timestamp_ns));
     let image = Image::from_rgb24(pixels, [width, height]);
     if let Err(error) = recording.log("camera/front", &image) {
         eprintln!("talos_viz: failed to log camera image: {error}");
@@ -287,13 +377,40 @@ fn log_camera(
 
 fn log_lidar(recording: &RecordingStream, start: &OnceLock<u64>, msg: &PointCloud24k) {
     let count = (msg.count as usize).min(PointCloud24k::MAX_POINTS);
+    log_points(
+        recording,
+        start,
+        msg.header.timestamp_ns,
+        count,
+        &msg.points[..count],
+    );
+}
+
+fn log_lidar_64k(recording: &RecordingStream, start: &OnceLock<u64>, msg: &PointCloud64k) {
+    let count = (msg.count as usize).min(PointCloud64k::MAX_POINTS);
+    log_points(
+        recording,
+        start,
+        msg.header.timestamp_ns,
+        count,
+        &msg.points[..count],
+    );
+}
+
+fn log_points(
+    recording: &RecordingStream,
+    start: &OnceLock<u64>,
+    timestamp_ns: u64,
+    count: usize,
+    points: &[PointXYZI],
+) {
     if count == 0 {
         return;
     }
 
     let mut z_min = f32::INFINITY;
     let mut z_max = f32::NEG_INFINITY;
-    for point in &msg.points[..count] {
+    for point in points {
         z_min = z_min.min(point.z);
         z_max = z_max.max(point.z);
     }
@@ -301,13 +418,13 @@ fn log_lidar(recording: &RecordingStream, start: &OnceLock<u64>, msg: &PointClou
 
     let mut positions = Vec::with_capacity(count);
     let mut colors = Vec::with_capacity(count);
-    for point in &msg.points[..count] {
+    for point in points {
         positions.push([point.x, point.y, point.z]);
         let color = turbo(f32::clamp((point.z - z_min) / z_range, 0.0, 1.0));
         colors.push(Color::from_rgb(color[0], color[1], color[2]));
     }
 
-    recording.set_time_sequence("time_ms", timeline_ms(start, msg.header.timestamp_ns));
+    recording.set_time_sequence("time_ms", timeline_ms(start, timestamp_ns));
     let points = Points3D::new(positions)
         .with_colors(colors)
         .with_radii([0.05]);
@@ -316,7 +433,7 @@ fn log_lidar(recording: &RecordingStream, start: &OnceLock<u64>, msg: &PointClou
     }
 }
 
-fn bgr_to_rgb(data: &[u8], width: u32, height: u32, scale: f64) -> (u32, u32, Vec<u8>) {
+fn to_rgb24(data: &[u8], width: u32, height: u32, scale: f64, bgr: bool) -> (u32, u32, Vec<u8>) {
     let src_width = width as usize;
     let src_height = height as usize;
     let out_width = ((width as f64 * scale).round() as usize).clamp(1, src_width);
@@ -327,9 +444,13 @@ fn bgr_to_rgb(data: &[u8], width: u32, height: u32, scale: f64) -> (u32, u32, Ve
         let (destination, _) = rgb.as_chunks_mut::<3>();
         let (source, _) = data.as_chunks::<3>();
         for (dst, src) in destination.iter_mut().zip(source) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
+            if bgr {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            } else {
+                *dst = *src;
+            }
         }
     } else {
         for y in 0..out_height {
@@ -338,9 +459,15 @@ fn bgr_to_rgb(data: &[u8], width: u32, height: u32, scale: f64) -> (u32, u32, Ve
                 let source_x = ((x as f64 / scale) as usize).min(src_width - 1);
                 let src = (source_y * src_width + source_x) * 3;
                 let dst = (y * out_width + x) * 3;
-                rgb[dst] = data[src + 2];
-                rgb[dst + 1] = data[src + 1];
-                rgb[dst + 2] = data[src];
+                if bgr {
+                    rgb[dst] = data[src + 2];
+                    rgb[dst + 1] = data[src + 1];
+                    rgb[dst + 2] = data[src];
+                } else {
+                    rgb[dst] = data[src];
+                    rgb[dst + 1] = data[src + 1];
+                    rgb[dst + 2] = data[src + 2];
+                }
             }
         }
     }
@@ -383,16 +510,24 @@ mod tests {
     }
 
     #[test]
-    fn bgr_to_rgb_full_and_half() {
+    fn to_rgb24_full_and_half() {
         let bgr = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
-        let (w, h, rgb) = bgr_to_rgb(&bgr, 2, 2, 1.0);
+        let (w, h, rgb) = to_rgb24(&bgr, 2, 2, 1.0, true);
         assert_eq!((w, h), (2, 2));
         assert_eq!(&rgb[..3], &[30, 20, 10]);
         assert_eq!(&rgb[3..6], &[60, 50, 40]);
 
-        let (w, h, rgb) = bgr_to_rgb(&bgr, 2, 2, 0.5);
+        let (w, h, rgb) = to_rgb24(&bgr, 2, 2, 0.5, true);
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgb, vec![30, 20, 10]);
+    }
+
+    #[test]
+    fn to_rgb24_passes_rgb_through_without_swapping() {
+        let rgb = [10u8, 20, 30, 40, 50, 60];
+        let (w, h, out) = to_rgb24(&rgb, 2, 1, 1.0, false);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, rgb.to_vec());
     }
 
     #[test]

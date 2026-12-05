@@ -1,10 +1,20 @@
-//! Decoders for the three ROS 1 sensor message types used by the Livox bags.
+//! Decoders for the ROS 1 sensor message types used by the Livox and M2DGR bags.
 
-use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 
-use talos_msgs::Image2448x2048;
+use anyhow::{anyhow, bail, Context, Result};
+use zune_jpeg::JpegDecoder;
+
+use talos_msgs::PointCloud64k;
 
 const POINTCLOUD_FLOAT32: u8 = 7;
+
+/// Pixel order of a decoded image buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelEncoding {
+    Rgb8,
+    Bgr8,
+}
 
 pub struct ImuSample {
     pub stamp_ns: u64,
@@ -12,12 +22,13 @@ pub struct ImuSample {
     pub gyro: [f32; 3],
 }
 
+/// A decoded image. JPEG frames own their RGB buffer, raw ROS images borrow the bag chunk.
 pub struct ImageSample<'a> {
     pub stamp_ns: u64,
     pub width: u32,
     pub height: u32,
-    pub encoding: u8,
-    pub data: &'a [u8],
+    pub encoding: PixelEncoding,
+    pub data: Cow<'a, [u8]>,
 }
 
 pub struct PointCloudView<'a> {
@@ -110,6 +121,8 @@ pub fn decode_imu(data: &[u8]) -> Result<ImuSample> {
     })
 }
 
+/// Decodes a `sensor_msgs/Image` message. The dimensions are left to the caller, which
+/// selects the matching Talos payload type.
 pub fn decode_image(data: &[u8]) -> Result<ImageSample<'_>> {
     let mut cursor = Cursor::new(data);
     let stamp_ns = cursor.header()?;
@@ -121,41 +134,85 @@ pub fn decode_image(data: &[u8]) -> Result<ImageSample<'_>> {
     let data_len = cursor.u32()? as usize;
     let pixels = cursor.take(data_len)?;
 
-    if width != Image2448x2048::WIDTH || height != Image2448x2048::HEIGHT {
-        bail!(
-            "expected a {}x{} image, bag contains {}x{}",
-            Image2448x2048::WIDTH,
-            Image2448x2048::HEIGHT,
-            width,
-            height
-        );
+    if width == 0 || height == 0 {
+        bail!("image has invalid dimensions {width}x{height}");
     }
     if is_bigendian != 0 {
         bail!("big-endian camera images are not supported");
     }
-    if step < Image2448x2048::WIDTH as usize * 3 {
-        bail!("image row step {step} is too small for 2448 bgr8 pixels");
-    }
-    if pixels.len() < Image2448x2048::DATA_LEN {
-        bail!(
-            "image payload is {} bytes, expected at least {}",
-            pixels.len(),
-            Image2448x2048::DATA_LEN
-        );
-    }
 
     let encoding = match encoding {
-        "bgr8" => Image2448x2048::ENCODING_BGR8,
-        "rgb8" => Image2448x2048::ENCODING_RGB8,
-        other => bail!("unsupported camera encoding `{other}`"),
+        "bgr8" => PixelEncoding::Bgr8,
+        "rgb8" => PixelEncoding::Rgb8,
+        other => bail!("unsupported camera encoding `{other}` (expected bgr8 or rgb8)"),
     };
+
+    let row_bytes = (width as usize)
+        .checked_mul(3)
+        .context("image width overflow")?;
+    let frame_bytes = row_bytes
+        .checked_mul(height as usize)
+        .context("image height overflow")?;
+    if step < row_bytes {
+        bail!("image row step {step} is too small for {width} bgr8 pixels");
+    }
+    if pixels.len() < frame_bytes {
+        bail!(
+            "image payload is {} bytes, expected at least {frame_bytes}",
+            pixels.len()
+        );
+    }
 
     Ok(ImageSample {
         stamp_ns,
         width,
         height,
         encoding,
-        data: &pixels[..Image2448x2048::DATA_LEN],
+        data: Cow::Borrowed(&pixels[..frame_bytes]),
+    })
+}
+
+/// Decodes a `sensor_msgs/CompressedImage` whose payload is a JPEG frame.
+///
+/// The returned buffer is RGB8 (zune-jpeg's default 3-channel output). Frames encoded from
+/// BGR8 are detected by the caller from the ROS `format` field when needed; the M2DGR color
+/// stream stores RGB8 JPEGs.
+pub fn decode_compressed_image(data: &[u8]) -> Result<ImageSample<'_>> {
+    let mut cursor = Cursor::new(data);
+    let stamp_ns = cursor.header()?;
+    let _format = cursor.string()?;
+    let payload_len = cursor.u32()? as usize;
+    let payload = cursor.take(payload_len)?;
+
+    let mut decoder = JpegDecoder::new(std::io::Cursor::new(payload));
+    let pixels = decoder
+        .decode()
+        .map_err(|error| anyhow!("JPEG decode failed: {error}"))?;
+    let info = decoder
+        .info()
+        .context("JPEG decoder returned no image information")?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    if width == 0 || height == 0 {
+        bail!("JPEG image has invalid dimensions {width}x{height}");
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .context("JPEG dimensions overflow")?;
+    if pixels.len() != expected {
+        bail!(
+            "JPEG decoded to {} bytes, expected {expected} for {width}x{height} RGB8",
+            pixels.len()
+        );
+    }
+
+    Ok(ImageSample {
+        stamp_ns,
+        width,
+        height,
+        encoding: PixelEncoding::Rgb8,
+        data: Cow::Owned(pixels),
     })
 }
 
@@ -200,10 +257,10 @@ pub fn decode_pointcloud(data: &[u8]) -> Result<PointCloudView<'_>> {
     let count = width
         .checked_mul(height)
         .context("point cloud width * height overflow")?;
-    if count > talos_msgs::PointCloud24k::MAX_POINTS {
+    if count > PointCloud64k::MAX_POINTS {
         bail!(
-            "point cloud has {count} points, but PointCloud24k supports at most {}",
-            talos_msgs::PointCloud24k::MAX_POINTS
+            "point cloud has {count} points, but PointCloud64k supports at most {}",
+            PointCloud64k::MAX_POINTS
         );
     }
     if point_step == 0 {
@@ -214,9 +271,8 @@ pub fn decode_pointcloud(data: &[u8]) -> Result<PointCloudView<'_>> {
         .context("point cloud payload size overflow")?;
     if points_data.len() < required_bytes {
         bail!(
-            "point cloud payload is {} bytes, expected at least {}",
-            points_data.len(),
-            required_bytes
+            "point cloud payload is {} bytes, expected at least {required_bytes}",
+            points_data.len()
         );
     }
 
@@ -250,4 +306,88 @@ pub fn decode_pointcloud(data: &[u8]) -> Result<PointCloudView<'_>> {
 pub fn read_f32(data: &[u8], offset: usize) -> f32 {
     let bytes = &data[offset..offset + 4];
     f32::from_bits(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ros_header(seq: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&9u32.to_le_bytes()); // frame_id "map" + NUL? no: length 9
+        out.extend_from_slice(b"map\0\0\0\0\0\0");
+        out
+    }
+
+    fn pointcloud_payload(count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ros_header(0));
+        out.extend_from_slice(&1u32.to_le_bytes()); // height
+        out.extend_from_slice(&(count as u32).to_le_bytes()); // width
+        out.extend_from_slice(&4u32.to_le_bytes()); // fields
+        for (name, offset) in [("x", 0u32), ("y", 4), ("z", 8), ("intensity", 12)] {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.push(7); // FLOAT32
+            out.extend_from_slice(&1u32.to_le_bytes());
+        }
+        out.push(0); // is_bigendian
+        out.extend_from_slice(&22u32.to_le_bytes()); // point_step
+        out.extend_from_slice(&(count as u32 * 22).to_le_bytes()); // row_step
+        out.extend_from_slice(&(count as u32 * 22).to_le_bytes()); // data_len
+        out.resize(out.len() + count * 22, 0);
+        out
+    }
+
+    #[test]
+    fn point_cloud_above_24k_is_accepted() {
+        let data = pointcloud_payload(49_000);
+        let cloud = decode_pointcloud(&data).expect("49k point cloud");
+        assert_eq!(cloud.count, 49_000);
+    }
+
+    #[test]
+    fn point_cloud_above_64k_is_rejected() {
+        let data = pointcloud_payload(PointCloud64k::MAX_POINTS + 1);
+        let error = decode_pointcloud(&data).err().expect("too many points");
+        assert!(error.to_string().contains("supports at most"));
+    }
+
+    #[test]
+    fn raw_image_with_bayer_encoding_is_rejected() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ros_header(0));
+        data.extend_from_slice(&2u32.to_le_bytes()); // height
+        data.extend_from_slice(&2u32.to_le_bytes()); // width
+        data.extend_from_slice(&11u32.to_le_bytes()); // "bayer_rggb8"
+        data.extend_from_slice(b"bayer_rggb8");
+        data.push(0);
+        data.extend_from_slice(&4u32.to_le_bytes()); // step
+        data.extend_from_slice(&4u32.to_le_bytes()); // data_len
+        data.extend_from_slice(&[0u8; 4]);
+        let error = decode_image(&data).err().expect("bayer must be rejected");
+        assert!(error.to_string().contains("unsupported camera encoding"));
+    }
+
+    #[test]
+    fn raw_rgb_image_is_borrowed_without_copy() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ros_header(0));
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&4u32.to_le_bytes()); // "rgb8"
+        data.extend_from_slice(b"rgb8");
+        data.push(0);
+        data.extend_from_slice(&6u32.to_le_bytes());
+        data.extend_from_slice(&12u32.to_le_bytes());
+        data.extend_from_slice(&[1u8; 12]);
+        let image = decode_image(&data).expect("rgb8 image");
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.encoding, PixelEncoding::Rgb8);
+        assert!(matches!(image.data, Cow::Borrowed(_)));
+    }
 }
