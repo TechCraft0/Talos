@@ -20,6 +20,7 @@ pub struct ImuSample {
     pub stamp_ns: u64,
     pub accel: [f32; 3],
     pub gyro: [f32; 3],
+    pub orientation: [f32; 4],
 }
 
 /// A decoded image. JPEG frames own their RGB buffer, raw ROS images borrow the bag chunk.
@@ -103,7 +104,10 @@ pub fn decode_imu(data: &[u8]) -> Result<ImuSample> {
     let stamp_ns = cursor.header()?;
     // sensor_msgs/Imu: orientation, orientation_covariance, angular_velocity,
     // angular_velocity_covariance, linear_acceleration, linear_acceleration_covariance.
-    cursor.skip(4 * 8)?;
+    let mut orientation = [0.0f32; 4];
+    for value in &mut orientation {
+        *value = cursor.f64()? as f32;
+    }
     cursor.skip(9 * 8)?;
     let mut gyro = [0.0f32; 3];
     for value in &mut gyro {
@@ -118,6 +122,7 @@ pub fn decode_imu(data: &[u8]) -> Result<ImuSample> {
         stamp_ns,
         accel,
         gyro,
+        orientation,
     })
 }
 

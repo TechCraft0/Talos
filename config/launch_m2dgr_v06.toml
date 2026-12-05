@@ -1,0 +1,29 @@
+# v0.6 live verification: RF-DETR CUDA + sector ground + ego + wall-filtered tracker.
+shutdown_grace_ms = 5000
+
+[[nodes]]
+name = "bag_player"
+command = "bag_player"
+args = ["--bag", "data/m2dgr/door_02.bag", "--imu-topic", "/camera/imu",
+        "--image-topic", "/camera/color/image_raw/compressed",
+        "--cloud-topic", "/velodyne_points", "--loop"]
+
+[[nodes]]
+name = "lidar_perception"
+command = "lidar_perception"
+
+[[nodes]]
+name = "lidar_tracker"
+command = "lidar_tracker"
+args = ["--imu-frame", "optical"]
+
+[[nodes]]
+name = "vision_detector"
+command = "vision_detector"
+args = ["--model", "data/models/rfdetr-medium.onnx", "--arch", "rfdetr",
+        "--device", "cuda", "--conf", "0.25"]
+
+[[nodes]]
+name = "talos_viz"
+command = "talos_viz"
+args = ["--connect", "127.0.0.1:9876", "--img-scale", "0.5", "--imu-frame", "optical"]

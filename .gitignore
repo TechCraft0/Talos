@@ -4,3 +4,8 @@
 *.rbl
 *.mcap
 *.bag
+*.onnx
+data/onnxruntime/
+data/ort-gpu/
+**/__pycache__/
+*.pyc

@@ -1,0 +1,33 @@
+# Talos v0.4 M2DGR perception loop.
+#
+#   talos launch config/launch_m2dgr_perception.toml
+#
+# bag_player replays door_02 into /sensor/{imu,cam_front,lidar}; lidar_perception
+# publishes /perception/{obstacles,bboxes}; talos_viz renders all streams in Rerun.
+#
+# The bag path is relative to the directory where `talos launch` is executed.
+
+shutdown_grace_ms = 5000
+
+[[nodes]]
+name = "bag_player"
+command = "bag_player"
+args = [
+    "--bag",
+    "data/m2dgr/door_02.bag",
+    "--imu-topic",
+    "/camera/imu",
+    "--image-topic",
+    "/camera/color/image_raw/compressed",
+    "--cloud-topic",
+    "/velodyne_points",
+]
+
+[[nodes]]
+name = "lidar_perception"
+command = "lidar_perception"
+
+[[nodes]]
+name = "talos_viz"
+command = "talos_viz"
+args = ["--img-scale", "0.25"]

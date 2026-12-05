@@ -1,0 +1,15 @@
+[package]
+name = "lidar_tracker"
+description = "Talos v0.5a pure-Rust 3D multi-object tracker (CV Kalman + Hungarian matching)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talos-core.workspace = true
+talos-msgs.workspace = true
+anyhow = "1"
+ctrlc = { version = "3.5.3", features = ["termination"] }
+libc = "0.2"

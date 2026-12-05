@@ -25,6 +25,7 @@ fn imu(seq: u64) -> ImuMsg {
         },
         accel: [0.0; 3],
         gyro: [0.0; 3],
+        orientation: [0.0, 0.0, 0.0, 1.0],
     }
 }
 

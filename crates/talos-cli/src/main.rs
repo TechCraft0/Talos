@@ -3,7 +3,7 @@
 //! Subcommands:
 //! * `launch <config>` - start all nodes from a TOML file and multiplex their output.
 //! * `list`            - list the currently active iceoryx2 services.
-//! * `hz <topic>`      - subscribe to a topic and report its frame rate and jitter.
+//! * `hz <topic>`      - subscribe to a topic and report its rate, jitter and latency.
 
 mod hz;
 mod launch;
@@ -19,7 +19,8 @@ Talos v0.3 - real-time zero-copy robot communication
 Usage:
   talos launch <config.toml>          start every node described by the config
   talos list [--all]                  list active iceoryx2 services
-  talos hz <topic> [--type <TYPE>]    measure topic rate and jitter (auto-detects type)
+  talos hz <topic> [--type <TYPE>] [--latency]
+                                      measure rate, jitter and end-to-end latency
   talos help                          show this help
 
 hz types:
@@ -28,6 +29,9 @@ hz types:
   image2448  talos_msgs/Image2448x2048
   lidar      talos_msgs/PointCloud24k
   lidar64    talos_msgs/PointCloud64k
+  bboxes     talos_msgs/BBox3DArray128
+  tracks     talos_msgs/TrackedObjectArray128
+  bboxes2d   talos_msgs/BBox2DArray128
   twist      talos_msgs/TwistCmd";
 
 fn main() -> ExitCode {
@@ -72,10 +76,13 @@ fn run() -> Result<()> {
                 bail!("`talos hz` requires a topic\n\n{USAGE}");
             };
             let mut kind: Option<String> = None;
+            let mut latency = false;
             while let Some(arg) = args.next() {
-                if arg == "--type" || arg == "-t" {
+                if arg == "--latency" || arg == "-l" {
+                    latency = true;
+                } else if arg == "--type" || arg == "-t" {
                     let Some(value) = args.next() else {
-                        bail!("`--type` requires one of: imu, image, image2448, lidar, lidar64, twist");
+                        bail!("`--type` requires one of: imu, image, image2448, lidar, lidar64, bboxes, tracks, bboxes2d, twist");
                     };
                     kind = Some(value);
                 } else if let Some(value) = arg.strip_prefix("--type=") {
@@ -84,7 +91,7 @@ fn run() -> Result<()> {
                     bail!("unexpected argument `{arg}` for `talos hz`");
                 }
             }
-            hz::run(&topic, kind.as_deref())
+            hz::run(&topic, kind.as_deref(), latency)
         }
         "help" | "-h" | "--help" => {
             println!("{USAGE}");

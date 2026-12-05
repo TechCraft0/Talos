@@ -29,6 +29,8 @@ pub struct ImuMsg {
     pub header: MsgHeader,
     pub accel: [f32; 3],
     pub gyro: [f32; 3],
+    /// Orientation quaternion `[x, y, z, w]`; all-zero means "not provided".
+    pub orientation: [f32; 4],
 }
 
 /// Planar velocity command for the chassis.
@@ -142,6 +144,125 @@ impl fmt::Debug for PointCloud64k {
     }
 }
 
+/// Axis-aligned 3D bounding box produced by the LiDAR perception pipeline.
+///
+/// `center` and `size` are in metres in the LiDAR frame; `size` is the full extent
+/// (dx, dy, dz). `yaw` is the rotation around the z axis in radians (the current
+/// clustering pipeline emits axis-aligned boxes and sets it to `0.0`).
+#[repr(C)]
+#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq)]
+#[type_name("talos_msgs/BBox3D")]
+pub struct BBox3D {
+    pub center: [f32; 3],
+    pub size: [f32; 3],
+    pub yaw: f32,
+    pub point_count: u32,
+    pub class_id: u32,
+}
+
+/// Fixed-capacity batch of 3D boxes (up to 128 per frame).
+#[repr(C)]
+#[derive(ZeroCopySend)]
+#[type_name("talos_msgs/BBox3DArray128")]
+pub struct BBox3DArray128 {
+    pub header: MsgHeader,
+    pub count: u32,
+    pub boxes: [BBox3D; Self::MAX_BOXES],
+}
+
+impl BBox3DArray128 {
+    pub const MAX_BOXES: usize = 128;
+}
+
+impl fmt::Debug for BBox3DArray128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BBox3DArray128")
+            .field("header", &self.header)
+            .field("count", &self.count)
+            .field("capacity", &Self::MAX_BOXES)
+            .finish()
+    }
+}
+
+/// One tracked object with a stable id, filtered bounding box and velocity estimate.
+///
+/// `velocity` is in m/s in the LiDAR/world frame (`vx, vy, vz`); `age` is the number of
+/// frames the track has existed and `hits` the number of consecutive matched frames.
+#[repr(C)]
+#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq)]
+#[type_name("talos_msgs/TrackedObject3D")]
+pub struct TrackedObject3D {
+    pub track_id: u32,
+    pub bbox: BBox3D,
+    pub velocity: [f32; 3],
+    pub age: u32,
+    pub hits: u32,
+}
+
+/// Fixed-capacity batch of tracked objects (up to 128 per frame).
+#[repr(C)]
+#[derive(ZeroCopySend)]
+#[type_name("talos_msgs/TrackedObjectArray128")]
+pub struct TrackedObjectArray128 {
+    pub header: MsgHeader,
+    pub count: u32,
+    pub objects: [TrackedObject3D; Self::MAX_OBJECTS],
+}
+
+impl TrackedObjectArray128 {
+    pub const MAX_OBJECTS: usize = 128;
+}
+
+impl fmt::Debug for TrackedObjectArray128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackedObjectArray128")
+            .field("header", &self.header)
+            .field("count", &self.count)
+            .field("capacity", &Self::MAX_OBJECTS)
+            .finish()
+    }
+}
+
+/// Axis-aligned 2D bounding box in original-image pixel coordinates.
+#[repr(C)]
+#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq)]
+#[type_name("talos_msgs/BBox2D")]
+pub struct BBox2D {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub score: f32,
+    pub class_id: u32,
+}
+
+/// Fixed-capacity batch of 2D detections (up to 128 per frame).
+#[repr(C)]
+#[derive(ZeroCopySend)]
+#[type_name("talos_msgs/BBox2DArray128")]
+pub struct BBox2DArray128 {
+    pub header: MsgHeader,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub count: u32,
+    pub boxes: [BBox2D; Self::MAX_BOXES],
+}
+
+impl BBox2DArray128 {
+    pub const MAX_BOXES: usize = 128;
+}
+
+impl fmt::Debug for BBox2DArray128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BBox2DArray128")
+            .field("header", &self.header)
+            .field("size", &(self.img_width, self.img_height))
+            .field("count", &self.count)
+            .field("capacity", &Self::MAX_BOXES)
+            .finish()
+    }
+}
+
 /// Raw 2448x2048x3 camera frame (~15MB) from the Livox bag.
 ///
 /// The image lives in shared memory. Never instantiate this type on the stack or pass it
@@ -204,6 +325,12 @@ mod tests {
         assert_loanable::<PointXYZI>();
         assert_loanable::<PointCloud24k>();
         assert_loanable::<PointCloud64k>();
+        assert_loanable::<BBox3D>();
+        assert_loanable::<BBox3DArray128>();
+        assert_loanable::<TrackedObject3D>();
+        assert_loanable::<TrackedObjectArray128>();
+        assert_loanable::<BBox2D>();
+        assert_loanable::<BBox2DArray128>();
         assert_loanable::<Image2448x2048>();
     }
 
@@ -218,10 +345,11 @@ mod tests {
     #[test]
     fn imu_msg_has_c_layout_without_padding() {
         assert_eq!(align_of::<ImuMsg>(), 8);
-        assert_eq!(size_of::<ImuMsg>(), 16 + 12 + 12);
+        assert_eq!(size_of::<ImuMsg>(), 16 + 12 + 12 + 16);
         assert_eq!(offset_of!(ImuMsg, header), 0);
         assert_eq!(offset_of!(ImuMsg, accel), 16);
         assert_eq!(offset_of!(ImuMsg, gyro), 28);
+        assert_eq!(offset_of!(ImuMsg, orientation), 40);
     }
 
     #[test]
@@ -278,6 +406,97 @@ mod tests {
     }
 
     #[test]
+    fn bbox3d_has_c_layout_without_padding() {
+        assert_eq!(align_of::<BBox3D>(), 4);
+        assert_eq!(size_of::<BBox3D>(), 36);
+        assert_eq!(offset_of!(BBox3D, center), 0);
+        assert_eq!(offset_of!(BBox3D, size), 12);
+        assert_eq!(offset_of!(BBox3D, yaw), 24);
+        assert_eq!(offset_of!(BBox3D, point_count), 28);
+        assert_eq!(offset_of!(BBox3D, class_id), 32);
+    }
+
+    #[test]
+    fn bbox2d_has_c_layout_without_padding() {
+        assert_eq!(align_of::<BBox2D>(), 4);
+        assert_eq!(size_of::<BBox2D>(), 24);
+        assert_eq!(offset_of!(BBox2D, x1), 0);
+        assert_eq!(offset_of!(BBox2D, y1), 4);
+        assert_eq!(offset_of!(BBox2D, x2), 8);
+        assert_eq!(offset_of!(BBox2D, y2), 12);
+        assert_eq!(offset_of!(BBox2D, score), 16);
+        assert_eq!(offset_of!(BBox2D, class_id), 20);
+    }
+
+    #[test]
+    fn bbox2d_array_128_has_c_layout() {
+        assert_eq!(align_of::<BBox2DArray128>(), 8);
+        // 16 (header) + 4 + 4 + 4 + 128 * 24 = 3100, padded to u64 alignment.
+        assert_eq!(size_of::<BBox2DArray128>(), 3104);
+        assert_eq!(offset_of!(BBox2DArray128, header), 0);
+        assert_eq!(offset_of!(BBox2DArray128, img_width), 16);
+        assert_eq!(offset_of!(BBox2DArray128, img_height), 20);
+        assert_eq!(offset_of!(BBox2DArray128, count), 24);
+        assert_eq!(offset_of!(BBox2DArray128, boxes), 28);
+        assert_eq!(BBox2DArray128::MAX_BOXES, 128);
+    }
+
+    #[test]
+    fn tracked_object_3d_has_c_layout() {
+        assert_eq!(align_of::<TrackedObject3D>(), 4);
+        assert_eq!(size_of::<TrackedObject3D>(), 60);
+        assert_eq!(offset_of!(TrackedObject3D, track_id), 0);
+        assert_eq!(offset_of!(TrackedObject3D, bbox), 4);
+        assert_eq!(offset_of!(TrackedObject3D, velocity), 40);
+        assert_eq!(offset_of!(TrackedObject3D, age), 52);
+        assert_eq!(offset_of!(TrackedObject3D, hits), 56);
+    }
+
+    #[test]
+    fn tracked_object_array_128_has_c_layout() {
+        assert_eq!(align_of::<TrackedObjectArray128>(), 8);
+        // 16 (header) + 4 (count) + 128 * 60 (objects) = 7700, padded to u64 alignment.
+        assert_eq!(size_of::<TrackedObjectArray128>(), 7704);
+        assert_eq!(offset_of!(TrackedObjectArray128, header), 0);
+        assert_eq!(offset_of!(TrackedObjectArray128, count), 16);
+        assert_eq!(offset_of!(TrackedObjectArray128, objects), 20);
+        assert_eq!(TrackedObjectArray128::MAX_OBJECTS, 128);
+    }
+
+    #[test]
+    fn bbox_array_128_has_c_layout() {
+        assert_eq!(align_of::<BBox3DArray128>(), 8);
+        // 16 (header) + 4 (count) + 128 * 36 (boxes) = 4628, padded to the u64 alignment.
+        assert_eq!(size_of::<BBox3DArray128>(), 4632);
+        assert_eq!(offset_of!(BBox3DArray128, header), 0);
+        assert_eq!(offset_of!(BBox3DArray128, count), 16);
+        assert_eq!(offset_of!(BBox3DArray128, boxes), 20);
+        assert_eq!(BBox3DArray128::MAX_BOXES, 128);
+    }
+
+    #[test]
+    fn bbox_array_debug_prints_a_summary() {
+        let array = BBox3DArray128 {
+            header: MsgHeader {
+                seq: 7,
+                timestamp_ns: 11,
+            },
+            count: 2,
+            boxes: [BBox3D {
+                center: [0.0; 3],
+                size: [0.0; 3],
+                yaw: 0.0,
+                point_count: 0,
+                class_id: 0,
+            }; BBox3DArray128::MAX_BOXES],
+        };
+        let text = format!("{array:?}");
+        assert!(text.contains("count: 2"));
+        assert!(text.contains("capacity: 128"));
+        assert!(text.len() < 200);
+    }
+
+    #[test]
     fn image_2448_has_c_layout_and_expected_bandwidth() {
         assert_eq!(Image2448x2048::DATA_LEN, 2448 * 2048 * 3);
         assert_eq!(align_of::<Image2448x2048>(), 8);
@@ -301,6 +520,15 @@ mod tests {
             assert_eq!(PointXYZI::type_name(), "talos_msgs/PointXYZI");
             assert_eq!(PointCloud24k::type_name(), "talos_msgs/PointCloud24k");
             assert_eq!(PointCloud64k::type_name(), "talos_msgs/PointCloud64k");
+            assert_eq!(BBox3D::type_name(), "talos_msgs/BBox3D");
+            assert_eq!(BBox3DArray128::type_name(), "talos_msgs/BBox3DArray128");
+            assert_eq!(TrackedObject3D::type_name(), "talos_msgs/TrackedObject3D");
+            assert_eq!(
+                TrackedObjectArray128::type_name(),
+                "talos_msgs/TrackedObjectArray128"
+            );
+            assert_eq!(BBox2D::type_name(), "talos_msgs/BBox2D");
+            assert_eq!(BBox2DArray128::type_name(), "talos_msgs/BBox2DArray128");
             assert_eq!(Image2448x2048::type_name(), "talos_msgs/Image2448x2048");
         }
     }

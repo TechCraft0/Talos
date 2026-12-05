@@ -1,6 +1,10 @@
 # Talos v0.3 dedicated simulation / real-time verification environment.
 #
-#   docker compose build
+#   ./scripts/docker-start.sh            # build if needed, start the container
+#   ./scripts/docker-shell.sh            # enter as the unprivileged `only` user
+#   ./scripts/docker-stop.sh             # stop and remove the container
+#
+# One-off commands (the entrypoint drops to `only` automatically):
 #   docker compose run --rm sim bash -lc 'cargo test --workspace'
 #   docker compose run --rm sim bash -lc './scripts/verify_v01.sh'
 #
@@ -17,6 +21,7 @@ services:
         ALL_PROXY: ${ALL_PROXY:-}
         NO_PROXY: ${NO_PROXY:-}
     image: talos-sim:v0.3.0
+    gpus: all
     container_name: talos-sim
     init: true
     working_dir: /workspace
@@ -39,9 +44,14 @@ services:
     environment:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: '1'
+      HOME: /home/only
+      ORT_DYLIB_PATH: /workspace/data/ort-gpu/lib/libonnxruntime.so
+      LD_LIBRARY_PATH: /workspace/data/ort-gpu/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
     stdin_open: true
     tty: true
-    command: bash
+    # Keep the container alive for `docker compose exec`; `docker compose run` overrides
+    # this command. The entrypoint drops to the `only` user.
+    command: ["sleep", "infinity"]
 
 volumes:
   cargo-registry:

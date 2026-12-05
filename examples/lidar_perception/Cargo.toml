@@ -1,0 +1,16 @@
+[package]
+name = "lidar_perception"
+description = "Talos v0.4 pure-Rust LiDAR perception: ROI, RANSAC ground, BEV clustering, 3D boxes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talos-core.workspace = true
+talos-msgs.workspace = true
+iceoryx2.workspace = true
+anyhow = "1"
+ctrlc = { version = "3.5.3", features = ["termination"] }
+libc = "0.2"

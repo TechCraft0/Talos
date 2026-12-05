@@ -4,6 +4,7 @@
 //! [`Node::spin`]. Publishers zero-copy loan shared memory via [`Publisher::loan_uninit`].
 
 pub mod error;
+pub mod imu;
 pub mod node;
 pub mod publisher;
 pub mod qos;

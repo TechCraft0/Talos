@@ -40,5 +40,24 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && cargo clippy --version \
     && rustfmt --version
 
+# Unprivileged development user. uid/gid 1000 matches the typical desktop user so the
+# bind-mounted workspace stays writable without root-owned artifacts. The password `1`
+# is intentional for this local simulation image (sudo/login as `only`).
+RUN apt-get -o Acquire::Retries=8 -o Acquire::http::Timeout=60 update \
+    && apt-get -o Acquire::Retries=8 -o Acquire::http::Timeout=60 install -y \
+        --no-install-recommends --fix-missing \
+        gosu \
+        sudo \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 only \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash --groups sudo only \
+    && echo 'only:1' | chpasswd
+
+# The entrypoint runs as root, prepares host-mounted resources (PM-QoS device, Cargo
+# volumes) and then drops to `only` for the requested command.
+COPY docker/entrypoint.sh /usr/local/bin/talos-entrypoint
+RUN chmod 0755 /usr/local/bin/talos-entrypoint
+
 WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/talos-entrypoint"]
 CMD ["bash"]

@@ -1,0 +1,36 @@
+# Talos v0.5a M2DGR multi-object tracking loop.
+#
+#   talos launch config/launch_m2dgr_mot.toml
+#
+# bag_player -> lidar_perception -> lidar_tracker -> talos_viz
+#
+# The bag path is relative to the directory where `talos launch` is executed.
+
+shutdown_grace_ms = 5000
+
+[[nodes]]
+name = "bag_player"
+command = "bag_player"
+args = [
+    "--bag",
+    "data/m2dgr/door_02.bag",
+    "--imu-topic",
+    "/camera/imu",
+    "--image-topic",
+    "/camera/color/image_raw/compressed",
+    "--cloud-topic",
+    "/velodyne_points",
+]
+
+[[nodes]]
+name = "lidar_perception"
+command = "lidar_perception"
+
+[[nodes]]
+name = "lidar_tracker"
+command = "lidar_tracker"
+
+[[nodes]]
+name = "talos_viz"
+command = "talos_viz"
+args = ["--img-scale", "0.25"]

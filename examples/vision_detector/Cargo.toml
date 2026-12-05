@@ -1,0 +1,23 @@
+[package]
+name = "vision_detector"
+description = "Talos v0.5b 2D vision detector (YOLOv8 ONNX via ort)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talos-core.workspace = true
+talos-msgs.workspace = true
+anyhow = "1"
+ctrlc = { version = "3.5.3", features = ["termination"] }
+libc = "0.2"
+# `load-dynamic` + API level 27 so the node can use the glibc-2.27-compatible
+# ONNX Runtime 1.27 shared library from scripts/fetch_vision_assets.sh on Ubuntu 22.04.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+    "std",
+    "load-dynamic",
+    "api-27",
+    "cuda",
+] }

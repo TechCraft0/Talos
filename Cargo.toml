@@ -7,6 +7,9 @@ members = [
     "examples/sensor_sim",
     "examples/algo_sim",
     "examples/bag_player",
+    "examples/lidar_perception",
+    "examples/lidar_tracker",
+    "examples/vision_detector",
     "examples/talos_viz",
 ]
 

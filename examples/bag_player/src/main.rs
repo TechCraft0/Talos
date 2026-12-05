@@ -492,6 +492,7 @@ fn publish_imu(publisher: &Publisher<ImuMsg>, seq: u64, sample: &decode::ImuSamp
         },
         accel: sample.accel,
         gyro: sample.gyro,
+        orientation: sample.orientation,
     };
     publisher
         .loan_uninit()

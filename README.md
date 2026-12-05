@@ -6,7 +6,24 @@ QoS) on top of [iceoryx2](https://iceoryx2.io/) shared memory, with no ROS insta
 ROS/C++ build stack.
 
 Current release: **v0.3.0** (Ubuntu 22.04 Docker simulation environment, real-time latency
-validation, Livox bag replay and Rerun visualization).
+validation, Livox bag replay and Rerun visualization). The v0.4 development line adds the
+pure-Rust `lidar_perception` node; v0.5a adds `lidar_tracker` and the complete
+bag -> perception -> tracking -> Rerun loop; v0.5b adds the YOLOv8 2D `vision_detector`;
+v0.6 adds sectorized ground segmentation, an ego robot/heading, RF-DETR CUDA inference and
+wall/yaw filtering in the tracker.
+
+## Live demo
+
+```bash
+./scripts/live.sh start     # Rerun Viewer + 5-node full stack (loops the bag)
+./scripts/live.sh status    # topics + web viewer URL
+./scripts/live.sh stop      # stop stack and Viewer
+```
+
+The script fetches the ONNX assets on first use, installs `rerun-sdk==0.28.2` if needed,
+builds the release binaries (first start only; `start --build` after code changes), opens a
+native Viewer on `$DISPLAY`, and serves <http://127.0.0.1:9090>. The stack runs with
+`--network host`, so `talos_viz --connect 127.0.0.1:9876` reaches the host Viewer.
 
 ## Why Talos
 
@@ -37,7 +54,10 @@ examples/
   sensor_sim/     100 Hz IMU + 30 Hz 640x480 camera simulator
   algo_sim/       latency statistics + /cmd/vel control publisher
   bag_player/     Livox and M2DGR ROS 1 bag replay (IMU, image, LiDAR)
-  talos_viz/      Rerun 3D point cloud / 2D camera / IMU scalar charts
+  lidar_perception/ pure-Rust ROI + RANSAC ground + BEV clustering + 3D boxes
+  lidar_tracker/  CV-Kalman multi-object tracker with Hungarian association
+  vision_detector/ YOLOv8 / RF-DETR 2D detector (ONNX Runtime CPU/CUDA via `ort`)
+  talos_viz/      Rerun point clouds / camera / 2D+3D boxes / tracks
 docker/           Ubuntu 22.04 real-time simulation image
 config/           launch.toml, launch_bag.toml
 scripts/          verify_v01.sh, rt_latency.sh, bag inspection tool
@@ -63,15 +83,26 @@ commands. The core supports up to 8 publishers/subscribers per service.
 
 Requirements: Linux, Docker Engine with Compose v2, and enough disk for the Rust dependency
 cache. The image is based on `ubuntu:22.04` and installs stable Rust (rustc >= 1.89),
-`cargo-clippy`, `rustfmt`, `pkg-config`, `libssl-dev`, `clang`, `procps` and `util-linux`.
+`cargo-clippy`, `rustfmt`, `pkg-config`, `libssl-dev`, `clang`, `procps`, `util-linux`,
+`sudo` and `gosu`.
 
 ```bash
-# Build the simulation image
-docker compose build
+./scripts/docker-start.sh     # build the image if needed, start the container
+./scripts/docker-shell.sh     # enter as the unprivileged `only` user
+./scripts/docker-stop.sh      # stop and remove the container (keeps Cargo volumes)
+```
 
-# Enter the container (bind-mounted workspace, persistent Cargo cache/target volumes)
+`docker-start.sh --build` forces a rebuild; `docker-stop.sh --purge` also removes the
+`cargo-registry`/`cargo-git`/`cargo-target` volumes. The container runs with the
+unprivileged user **`only`** (uid/gid 1000, matching the host desktop user) and password
+**`1`** for `sudo`; the entrypoint prepares the PM-QoS device and the root-owned Cargo
+volumes once, then drops privileges. One-off commands also run as `only`:
+
+```bash
 docker compose run --rm sim bash
 ```
+
+`./scripts/docker-shell.sh --root` enters as root when needed.
 
 Inside the container:
 
@@ -176,6 +207,66 @@ first frame:
 `talos hz` and `talos_viz` auto-detect `Image640x480` and `PointCloud64k`, so the same
 `talos list` / `talos hz` / `talos_viz --rrd` workflow works without extra flags.
 
+### Perception loop (v0.4)
+
+`lidar_perception` subscribes to `/sensor/lidar`, crops the ROI, fits a RANSAC ground
+plane, clusters non-ground points on a 0.25 m BEV grid and publishes:
+
+- `/perception/obstacles` (`PointCloud64k`) — non-ground obstacle points;
+- `/perception/bboxes` (`BBox3DArray128`) — axis-aligned 3D boxes with the input frame
+  timestamp preserved for end-to-end latency measurements.
+
+One command starts the full bag -> perception -> Rerun loop:
+
+```bash
+talos launch config/launch_m2dgr_perception.toml
+```
+
+The node prints per-second `avg_ms`, obstacle-point and box counts, and a global
+mean/P50/P99 summary when it stops. `talos hz /perception/obstacles` and
+`talos hz /perception/bboxes` work without a `--type` flag.
+
+### Tracking loop (v0.5a)
+
+`lidar_tracker` consumes `/perception/bboxes` and adds a constant-velocity Kalman filter
+(state `[x,y,z,vx,vy,vz]`, 3D centre measurement, dt from the message timestamps clamped to
+10-500 ms), Hungarian data association on BEV centre distance with a 2 m gate, and
+`min_hits = 3` / `max_age = 5` track lifecycle management. Confirmed tracks are published
+on `/perception/tracks` (`TrackedObjectArray128`) with the input frame timestamp, and
+`track_id` is globally monotonic.
+
+```bash
+talos launch config/launch_m2dgr_mot.toml
+```
+
+`talos hz /perception/tracks` auto-detects the new payload. `talos_viz` renders tracked
+boxes (colour hashed by id, `ID:<id> <speed>m/s` labels), velocity arrows (targets slower
+than 0.2 m/s are skipped) and the last 30 centres per track as trajectory lines.
+
+### Vision detection loop (v0.5b)
+
+`vision_detector` subscribes to `/sensor/cam_front` (both image payload types), letterboxes
+the frame to 640x640, runs YOLOv8n inference through ONNX Runtime and publishes per-class
+NMS-filtered boxes on `/perception/bboxes_2d` (`BBox2DArray128`, original pixel coordinates,
+input timestamp preserved).
+
+```bash
+./scripts/fetch_vision_assets.sh          # YOLOv8n + CPU ONNX Runtime
+./scripts/fetch_vision_assets.sh --gpu    # + RF-DETR CUDA 13 / cuDNN 9 / ORT GPU
+talos launch config/launch_m2dgr_vision.toml
+```
+
+The model is the COCO YOLOv8n export with a `[1, 3, 640, 640]` input and `[1, 84, 8400]`
+output (normalised box coordinates are converted back to input pixels before the letterbox
+inverse). `--conf` defaults to 0.35 and `--iou` to 0.45; on the first 20 s of the M2DGR
+`door_02` sequence the COCO scores are low, so the demo uses `--conf 0.10`.
+
+ONNX Runtime is loaded dynamically from `data/onnxruntime/lib/libonnxruntime.so`
+(`ORT_DYLIB_PATH` is set in `docker-compose.yml`). This is a prebuilt C++ runtime shipped
+with the node; `talos-core`, `talos-msgs`, `lidar_perception` and `lidar_tracker` remain
+100% Rust. `talos_viz` overlays the boxes on `camera/front/bboxes_2d`, scaling the pixel
+coordinates by `--img-scale` and labelling them with COCO class names and scores.
+
 ### Inspection commands
 
 ```bash
@@ -184,6 +275,10 @@ talos list --all                   # include internal talos-notify/* event servi
 talos hz /sensor/imu               # auto-detect payload type
 talos hz /sensor/cam_front         # Image640x480 / Image2448x2048 (auto)
 talos hz /sensor/lidar             # PointCloud24k / PointCloud64k (auto)
+talos hz /perception/obstacles     # PointCloud64k (auto)
+talos hz /perception/bboxes        # BBox3DArray128 (auto)
+talos hz /perception/tracks        # TrackedObjectArray128 (auto)
+talos hz /perception/bboxes_2d     # BBox2DArray128 (auto)
 talos hz /cmd/vel --type twist
 ```
 
@@ -204,7 +299,7 @@ write bursts and do not reflect the real 200 Hz stream. Published Talos frames c
 
 ## Tests
 
-The workspace currently has 38 tests:
+The workspace currently has 60 tests:
 
 ```bash
 cargo test --workspace
@@ -213,7 +308,13 @@ cargo fmt --all -- --check
 ```
 
 - `talos-msgs`: C layout, size/offset and `ZeroCopySend`/`IceoryxSend` bounds for all
-  messages, including the 15 MiB image, 24k-point and 64k-point clouds.
+  messages, including the 15 MiB image, 24k/64k-point clouds, the 3D box batch and the
+  tracked-object batch.
+- `lidar_perception`: RANSAC plane recovery, ROI/ego filters, BEV cluster connectivity and
+  percentile helpers.
+- `lidar_tracker`: Kalman velocity convergence, 3x3 inversion, Hungarian nearest/gated
+  association, track confirmation/deletion and monotonic ids.
+- `vision_detector`: IoU, per-class NMS and letterbox coordinate restoration.
 - `talos-core`: single-process QoS/timer/loan paths and cross-process SIGINT/SIGTERM +
   `/dev/shm` cleanup.
 - Examples: timer/CLI/statistics helpers.

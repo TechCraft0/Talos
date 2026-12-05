@@ -84,6 +84,7 @@ fn publish_imu(publisher: &Publisher<ImuMsg>, seq: u64) {
         },
         accel: [0.01 * seq as f32, 0.02, 9.81],
         gyro: [0.0, 0.0, 0.01 * seq as f32],
+        orientation: [0.0, 0.0, 0.0, 1.0],
     };
     if let Err(e) = sample.write_payload(msg).send() {
         eprintln!("sensor_sim: failed to send IMU sample: {e}");
