@@ -16,7 +16,7 @@ The full architecture, red lines, acceptance thresholds and roadmap are in
 
 | Crate | Responsibility | Runtime dependencies |
 | :--- | :--- | :--- |
-| `talos-abi` | 64-byte `MsgHeader` / `MetaHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
+| `talos-abi` | 64-byte `MsgHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
 | `talos-msgs` | Standard fixed and dynamic message contracts (`Imu`, `Odometry`, `Detection2DArray`, `Image`, `PointCloud`, `Tensor`) | `talos-abi` only |
 
 Both crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
@@ -32,13 +32,15 @@ Track B (dynamic image/point-cloud/tensor payloads) uses:
 
 ```text
 0..64      MsgHeader     64 B
-64..128    MetaHeader    64 B
+64..128    MetaHeader    64 B, concrete type such as talos_msgs::Image
 128..128+N payload       N B, 64-B aligned
 ```
 
-The 64-byte metadata blocks (`TalosImage`, `TalosPointCloud`, `TalosTensor`) carry explicit
-dimensions/stride/format and reserve the DMA-BUF/NVMM fields for later evolution; no
-resolution or sensor-specific name is hardcoded in the message crate.
+The 64-byte metadata block (`Image`, `PointCloud`, `Tensor`) carries explicit
+dimensions/stride/format and reserves the DMA-BUF/NVMM fields for later evolution; no
+resolution or sensor-specific name is hardcoded in the message crate. The concrete metadata
+type is identified by `MsgHeader::type_hash`, so the same bytes are interpreted identically
+by Rust, C and C++ consumers.
 
 ### Type hashes
 
@@ -56,10 +58,10 @@ cargo test --workspace
 ```
 
 `check_headers.sh` builds the C headers and compiles
-[`crates/talos-msgs/tests/c_header_layout.c`](crates/talos-msgs/tests/c_header_layout.c),
-which asserts the C sizes/alignments/offsets with `cc -Wall -Wextra -Werror`.
+[`crates/talos-msgs/tests/c_header_layout.c`](crates/talos-msgs/tests/c_header_layout.c)
+with `-Wall -Wextra -Werror` as both C11 and C++20.
 
-Expected test count after Phase 1: **14 tests** (9 ABI + 5 message-layout tests).
+Expected test count after Phase 1: **13 tests** (8 ABI + 5 message-layout tests).
 
 ## Roadmap
 

@@ -5,9 +5,9 @@
 //!
 //! * **Track A (fixed)**: [`Imu`], [`Odometry`] and [`Detection2DArray`] are
 //!   `#[repr(C, align(64))]` values beginning with a [`MsgHeader`].
-//! * **Track B (dynamic)**: [`Image`], [`PointCloud`] and [`Tensor`] are 64-byte metadata
-//!   blocks placed at byte offset 64 of the shared-memory message; the raw payload starts
-//!   at [`talos_abi::DYNAMIC_PAYLOAD_OFFSET`].
+//! * **Track B (dynamic)**: [`Image`], [`PointCloud`] and [`Tensor`] are the concrete
+//!   64-byte metadata blocks placed at byte offset 64 of the shared-memory message; the raw
+//!   payload starts at [`talos_abi::DYNAMIC_PAYLOAD_OFFSET`].
 //!
 //! No message hardcodes a resolution, point count or camera name. Dynamic payload sizes are
 //! chosen at loan time by the core runtime.
@@ -15,6 +15,7 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(missing_docs)]
 
+use core::mem::{align_of, offset_of, size_of};
 use talos_abi::{
     type_hash, DynamicMsg, FixedMsg, HwBufferDescriptor, MetaKind, MsgHeader, TypeHash,
 };
@@ -179,10 +180,10 @@ pub enum PixelFormat {
     Custom = 0xFFFF,
 }
 
-/// 64-byte image metadata block (track B).
+/// 64-byte image metadata block (track B), placed at byte offset
+/// [`talos_abi::MSG_HEADER_SIZE`] of the shared-memory message.
 ///
-/// The actual pixel payload follows at the byte offset stored in the
-/// [`talos_abi::MetaHeader`] written by the runtime.
+/// The actual pixel payload follows at [`talos_abi::DYNAMIC_PAYLOAD_OFFSET`].
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -367,6 +368,69 @@ impl TypeHash for Tensor {
 impl DynamicMsg for Tensor {
     const META_KIND: MetaKind = MetaKind::Tensor;
 }
+
+// Compile-time layout contract shared with the generated C headers.
+const _: () = {
+    assert!(size_of::<Imu>() == 128);
+    assert!(align_of::<Imu>() == 64);
+    assert!(offset_of!(Imu, header) == 0);
+    assert!(offset_of!(Imu, accel) == 64);
+    assert!(offset_of!(Imu, gyro) == 76);
+    assert!(size_of::<Odometry>() == 192);
+    assert!(align_of::<Odometry>() == 64);
+    assert!(offset_of!(Odometry, header) == 0);
+    assert!(offset_of!(Odometry, position) == 64);
+    assert!(offset_of!(Odometry, orientation) == 88);
+    assert!(offset_of!(Odometry, linear_velocity) == 120);
+    assert!(offset_of!(Odometry, angular_velocity) == 144);
+    assert!(size_of::<Detection2D>() == 28);
+    assert!(align_of::<Detection2D>() == 4);
+    assert!(offset_of!(Detection2D, x) == 0);
+    assert!(offset_of!(Detection2D, y) == 4);
+    assert!(offset_of!(Detection2D, width) == 8);
+    assert!(offset_of!(Detection2D, height) == 12);
+    assert!(offset_of!(Detection2D, score) == 16);
+    assert!(offset_of!(Detection2D, class_id) == 20);
+    assert!(offset_of!(Detection2D, track_id) == 24);
+    assert!(size_of::<Detection2DArray>() == 7296);
+    assert!(align_of::<Detection2DArray>() == 64);
+    assert!(offset_of!(Detection2DArray, header) == 0);
+    assert!(offset_of!(Detection2DArray, count) == 64);
+    assert!(offset_of!(Detection2DArray, reserved0) == 68);
+    assert!(offset_of!(Detection2DArray, detections) == 72);
+    assert!(size_of::<Image>() == 64);
+    assert!(align_of::<Image>() == 64);
+    assert!(offset_of!(Image, width) == 0);
+    assert!(offset_of!(Image, height) == 4);
+    assert!(offset_of!(Image, stride) == 8);
+    assert!(offset_of!(Image, pixel_format) == 12);
+    assert!(offset_of!(Image, flags) == 14);
+    assert!(offset_of!(Image, frame_id_hash) == 16);
+    assert!(offset_of!(Image, hw_desc) == 24);
+    assert!(offset_of!(Image, reserved) == 40);
+    assert!(size_of::<PointCloud>() == 64);
+    assert!(align_of::<PointCloud>() == 64);
+    assert!(offset_of!(PointCloud, point_count) == 0);
+    assert!(offset_of!(PointCloud, point_stride) == 4);
+    assert!(offset_of!(PointCloud, point_format) == 8);
+    assert!(offset_of!(PointCloud, flags) == 10);
+    assert!(offset_of!(PointCloud, reserved0) == 12);
+    assert!(offset_of!(PointCloud, frame_id_hash) == 16);
+    assert!(offset_of!(PointCloud, hw_desc) == 24);
+    assert!(offset_of!(PointCloud, reserved) == 40);
+    assert!(size_of::<Tensor>() == 64);
+    assert!(align_of::<Tensor>() == 64);
+    assert!(offset_of!(Tensor, dims) == 0);
+    assert!(offset_of!(Tensor, element_type) == 16);
+    assert!(offset_of!(Tensor, flags) == 18);
+    assert!(offset_of!(Tensor, reserved0) == 20);
+    assert!(offset_of!(Tensor, frame_id_hash) == 24);
+    assert!(offset_of!(Tensor, hw_desc) == 32);
+    assert!(offset_of!(Tensor, reserved) == 48);
+    assert!(size_of::<PixelFormat>() == 2);
+    assert!(size_of::<PointFormat>() == 2);
+    assert!(size_of::<TensorElement>() == 2);
+};
 
 #[cfg(test)]
 mod tests {

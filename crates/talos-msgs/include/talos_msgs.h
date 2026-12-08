@@ -250,10 +250,10 @@ typedef struct TALOS_ALIGN(64) TalosDetection2DArray {
 } TalosDetection2DArray;
 
 /**
- * 64-byte image metadata block (track B).
+ * 64-byte image metadata block (track B), placed at byte offset
+ * [`talos_abi::MSG_HEADER_SIZE`] of the shared-memory message.
  *
- * The actual pixel payload follows at the byte offset stored in the
- * [`talos_abi::MetaHeader`] written by the runtime.
+ * The actual pixel payload follows at [`talos_abi::DYNAMIC_PAYLOAD_OFFSET`].
  */
 typedef struct TALOS_ALIGN(64) TalosImage {
   /**

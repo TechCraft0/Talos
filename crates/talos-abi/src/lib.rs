@@ -8,9 +8,14 @@
 //!
 //! ```text
 //! 0..64      MsgHeader   (64 bytes, 64-byte aligned)
-//! 64..128    MetaHeader  (64 bytes, 64-byte aligned)
+//! 64..128    MetaHeader  (64-byte, message-specific metadata block)
 //! 128..128+N Payload     (N bytes, starts 64-byte aligned)
 //! ```
+//!
+//! The `MetaHeader` region is not a generic struct: each dynamic message crate defines
+//! its own `#[repr(C, align(64))]` 64-byte view (for example `talos_msgs::Image`). The
+//! concrete type is identified by [`MsgHeader::type_hash`], so the runtime and C/C++
+//! consumers interpret the same bytes without an extra tag or a second layout.
 //!
 //! Fixed-size messages use a `#[repr(C, align(64))]` struct containing a [`MsgHeader`]
 //! followed by the concrete payload fields.
@@ -19,22 +24,21 @@
 #![deny(missing_docs)]
 
 use core::fmt;
+use core::mem::{align_of, offset_of, size_of};
 
 /// Version of the Talos ABI contract.
 pub const ABI_VERSION: u16 = 1;
 
 /// Magic value stored in every [`MsgHeader`].
 pub const MSG_MAGIC: u32 = 0x5441_4C53; // "TALS"
-/// Magic value stored in every [`MetaHeader`].
-pub const META_MAGIC: u32 = 0x5441_4C4D; // "TALM"
 /// Magic value stored in every [`ControlCommand`].
 pub const CONTROL_MAGIC: u32 = 0x5441_4C43; // "TALC"
 
 /// Size of [`MsgHeader`] in bytes.
 pub const MSG_HEADER_SIZE: usize = 64;
-/// Size of [`MetaHeader`] in bytes.
+/// Size of the message-specific metadata block that follows [`MsgHeader`] in track B.
 pub const META_HEADER_SIZE: usize = 64;
-/// Byte offset of the dynamic payload after `MsgHeader + MetaHeader`.
+/// Byte offset of the dynamic payload after the metadata block.
 pub const DYNAMIC_PAYLOAD_OFFSET: usize = MSG_HEADER_SIZE + META_HEADER_SIZE;
 
 /// Maximum number of inline parameter bytes in [`ParamValue`].
@@ -135,7 +139,7 @@ impl Default for MsgHeader {
     }
 }
 
-/// Kind of dynamic-message metadata stored in [`MetaHeader`].
+/// Kind of dynamic-message metadata stored in the 64-byte track B metadata block.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MetaKind {
@@ -148,70 +152,6 @@ pub enum MetaKind {
     PointCloud = 2,
     /// Tensor metadata (`width/height/stride` reinterpreted as dimensions).
     Tensor = 3,
-}
-
-/// Fixed 64-byte metadata header following [`MsgHeader`] for dynamic messages.
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MetaHeader {
-    /// [`META_MAGIC`] for a valid metadata header.
-    pub magic: u32,
-    /// [`ABI_VERSION`] at the time the message was produced.
-    pub version: u16,
-    /// Interpretation of the metadata fields.
-    pub meta_kind: MetaKind,
-    /// Absolute byte offset of the payload (normally [`DYNAMIC_PAYLOAD_OFFSET`]).
-    pub payload_offset: u32,
-    /// Payload length in bytes.
-    pub payload_len: u32,
-    /// Image width, point count, or tensor width depending on `meta_kind`.
-    pub width: u32,
-    /// Image height or tensor height depending on `meta_kind`.
-    pub height: u32,
-    /// Explicit row/point stride in bytes.
-    pub stride: u32,
-    /// Pixel, point or tensor element format code.
-    pub format: u32,
-    /// Stable hash of the frame/sensor identifier.
-    pub frame_id_hash: u64,
-    /// Metadata flags; reserved for future use.
-    pub flags: u32,
-    /// Reserved for future metadata extensions.
-    pub reserved0: u32,
-    /// Hardware buffer descriptor; zeroed for inline shared memory.
-    pub hw_desc: HwBufferDescriptor,
-}
-
-impl MetaHeader {
-    /// Creates a metadata header of the given kind with default dimensions.
-    pub const fn new(meta_kind: MetaKind) -> Self {
-        Self {
-            magic: META_MAGIC,
-            version: ABI_VERSION,
-            meta_kind,
-            payload_offset: DYNAMIC_PAYLOAD_OFFSET as u32,
-            payload_len: 0,
-            width: 0,
-            height: 0,
-            stride: 0,
-            format: 0,
-            frame_id_hash: 0,
-            flags: 0,
-            reserved0: 0,
-            hw_desc: HwBufferDescriptor {
-                pool_id: 0,
-                slot_index: 0,
-                dma_fd: -1,
-                flags: 0,
-            },
-        }
-    }
-}
-
-impl Default for MetaHeader {
-    fn default() -> Self {
-        Self::new(MetaKind::Unknown)
-    }
 }
 
 /// Lifecycle state of a Talos node.
@@ -490,9 +430,13 @@ pub trait TypeHash {
 /// Marker for fixed-size, strong-typed messages (track A).
 pub trait FixedMsg: TypeHash {}
 
-/// Marker for dynamic-slice messages (track B) placed after a [`MetaHeader`].
+/// Marker for dynamic-slice messages (track B).
+///
+/// A `DynamicMsg` value is the 64-byte metadata block placed at byte offset
+/// [`MSG_HEADER_SIZE`], immediately followed by the raw payload at
+/// [`DYNAMIC_PAYLOAD_OFFSET`].
 pub trait DynamicMsg: TypeHash {
-    /// Metadata interpretation used by the 64-byte [`MetaHeader`].
+    /// Metadata interpretation used by diagnostics and runtime validation.
     const META_KIND: MetaKind;
 }
 
@@ -508,6 +452,53 @@ pub const fn type_hash(name: &str) -> u64 {
     }
     hash
 }
+
+// Compile-time layout contract. These assertions fail the build, not just the test suite.
+const _: () = {
+    assert!(size_of::<MsgHeader>() == MSG_HEADER_SIZE);
+    assert!(align_of::<MsgHeader>() == 64);
+    assert!(offset_of!(MsgHeader, magic) == 0);
+    assert!(offset_of!(MsgHeader, version) == 4);
+    assert!(offset_of!(MsgHeader, header_len) == 6);
+    assert!(offset_of!(MsgHeader, type_hash) == 8);
+    assert!(offset_of!(MsgHeader, seq) == 16);
+    assert!(offset_of!(MsgHeader, timestamp_ns) == 24);
+    assert!(offset_of!(MsgHeader, payload_len) == 32);
+    assert!(offset_of!(MsgHeader, pub_node_id) == 36);
+    assert!(offset_of!(MsgHeader, mem_backend) == 40);
+    assert!(offset_of!(MsgHeader, flags) == 41);
+    assert!(offset_of!(MsgHeader, reserved0) == 42);
+    assert!(offset_of!(MsgHeader, hw_desc) == 44);
+    assert!(offset_of!(MsgHeader, reserved1) == 60);
+    assert!(size_of::<HwBufferDescriptor>() == 16);
+    assert!(align_of::<HwBufferDescriptor>() == 4);
+    assert!(offset_of!(HwBufferDescriptor, pool_id) == 0);
+    assert!(offset_of!(HwBufferDescriptor, slot_index) == 4);
+    assert!(offset_of!(HwBufferDescriptor, dma_fd) == 8);
+    assert!(offset_of!(HwBufferDescriptor, flags) == 12);
+    assert!(size_of::<ParamData>() == PARAM_BYTES_MAX);
+    assert!(size_of::<ParamValue>() == 72);
+    assert!(align_of::<ParamValue>() == 8);
+    assert!(offset_of!(ParamValue, kind) == 0);
+    assert!(offset_of!(ParamValue, reserved) == 1);
+    assert!(offset_of!(ParamValue, data) == 8);
+    assert!(size_of::<ControlCommand>() == 128);
+    assert!(align_of::<ControlCommand>() == 64);
+    assert!(offset_of!(ControlCommand, magic) == 0);
+    assert!(offset_of!(ControlCommand, request_id) == 8);
+    assert!(offset_of!(ControlCommand, node_id) == 16);
+    assert!(offset_of!(ControlCommand, param_id) == 20);
+    assert!(offset_of!(ControlCommand, value) == 24);
+    assert!(offset_of!(ControlCommand, reserved) == 96);
+    assert!(size_of::<NodeState>() == 1);
+    assert!(size_of::<MetaKind>() == 2);
+    assert!(size_of::<MemBackend>() == 1);
+    assert!(size_of::<ParamKind>() == 1);
+    assert!(size_of::<ControlOp>() == 1);
+    assert!(size_of::<ErrorCode>() == 4);
+    assert!(META_HEADER_SIZE == 64);
+    assert!(DYNAMIC_PAYLOAD_OFFSET == 128);
+};
 
 #[cfg(test)]
 mod tests {
@@ -530,19 +521,6 @@ mod tests {
         assert_eq!(offset_of!(MsgHeader, flags), 41);
         assert_eq!(offset_of!(MsgHeader, hw_desc), 44);
         assert_eq!(offset_of!(MsgHeader, reserved1), 60);
-    }
-
-    #[test]
-    fn meta_header_is_exactly_64_bytes_and_aligned() {
-        assert_eq!(size_of::<MetaHeader>(), 64);
-        assert_eq!(align_of::<MetaHeader>(), 64);
-        assert_eq!(offset_of!(MetaHeader, magic), 0);
-        assert_eq!(offset_of!(MetaHeader, meta_kind), 6);
-        assert_eq!(offset_of!(MetaHeader, payload_offset), 8);
-        assert_eq!(offset_of!(MetaHeader, width), 16);
-        assert_eq!(offset_of!(MetaHeader, stride), 24);
-        assert_eq!(offset_of!(MetaHeader, frame_id_hash), 32);
-        assert_eq!(offset_of!(MetaHeader, hw_desc), 48);
     }
 
     #[test]
@@ -610,12 +588,6 @@ mod tests {
         assert_eq!(header.seq, 7);
         assert_eq!(header.timestamp_ns, 99);
         assert_eq!(header.mem_backend, MemBackend::ShmInline);
-
-        let meta = MetaHeader::new(MetaKind::Image);
-        assert_eq!(meta.magic, META_MAGIC);
-        assert_eq!(meta.version, ABI_VERSION);
-        assert_eq!(meta.payload_offset, DYNAMIC_PAYLOAD_OFFSET as u32);
-        assert_eq!(meta.meta_kind, MetaKind::Image);
 
         let command = ControlCommand::new(ControlOp::Pause, 3);
         assert_eq!(command.magic, CONTROL_MAGIC);

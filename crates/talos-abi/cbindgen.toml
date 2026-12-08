@@ -12,7 +12,6 @@ include = [
     "HwBufferDescriptor",
     "MsgHeader",
     "MemBackend",
-    "MetaHeader",
     "MetaKind",
     "NodeState",
     "ErrorCode",

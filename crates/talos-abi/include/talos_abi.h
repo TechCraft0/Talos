@@ -23,11 +23,6 @@
 #define TalosMSG_MAGIC 1413565523
 
 /**
- * Magic value stored in every [`MetaHeader`].
- */
-#define TalosMETA_MAGIC 1413565517
-
-/**
  * Magic value stored in every [`ControlCommand`].
  */
 #define TalosCONTROL_MAGIC 1413565507
@@ -38,12 +33,12 @@
 #define TalosMSG_HEADER_SIZE 64
 
 /**
- * Size of [`MetaHeader`] in bytes.
+ * Size of the message-specific metadata block that follows [`MsgHeader`] in track B.
  */
 #define TalosMETA_HEADER_SIZE 64
 
 /**
- * Byte offset of the dynamic payload after `MsgHeader + MetaHeader`.
+ * Byte offset of the dynamic payload after the metadata block.
  */
 #define TalosDYNAMIC_PAYLOAD_OFFSET (TalosMSG_HEADER_SIZE + TalosMETA_HEADER_SIZE)
 
@@ -82,7 +77,7 @@ typedef uint8_t TalosMemBackend;
 #endif // __cplusplus
 
 /**
- * Kind of dynamic-message metadata stored in [`MetaHeader`].
+ * Kind of dynamic-message metadata stored in the 64-byte track B metadata block.
  */
 enum TalosMetaKind
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -353,64 +348,6 @@ typedef struct TALOS_ALIGN(64) TalosMsgHeader {
    */
   uint8_t reserved1[4];
 } TalosMsgHeader;
-
-/**
- * Fixed 64-byte metadata header following [`MsgHeader`] for dynamic messages.
- */
-typedef struct TALOS_ALIGN(64) TalosMetaHeader {
-  /**
-   * [`META_MAGIC`] for a valid metadata header.
-   */
-  uint32_t magic;
-  /**
-   * [`ABI_VERSION`] at the time the message was produced.
-   */
-  uint16_t version;
-  /**
-   * Interpretation of the metadata fields.
-   */
-  TalosMetaKind meta_kind;
-  /**
-   * Absolute byte offset of the payload (normally [`DYNAMIC_PAYLOAD_OFFSET`]).
-   */
-  uint32_t payload_offset;
-  /**
-   * Payload length in bytes.
-   */
-  uint32_t payload_len;
-  /**
-   * Image width, point count, or tensor width depending on `meta_kind`.
-   */
-  uint32_t width;
-  /**
-   * Image height or tensor height depending on `meta_kind`.
-   */
-  uint32_t height;
-  /**
-   * Explicit row/point stride in bytes.
-   */
-  uint32_t stride;
-  /**
-   * Pixel, point or tensor element format code.
-   */
-  uint32_t format;
-  /**
-   * Stable hash of the frame/sensor identifier.
-   */
-  uint64_t frame_id_hash;
-  /**
-   * Metadata flags; reserved for future use.
-   */
-  uint32_t flags;
-  /**
-   * Reserved for future metadata extensions.
-   */
-  uint32_t reserved0;
-  /**
-   * Hardware buffer descriptor; zeroed for inline shared memory.
-   */
-  struct TalosHwBufferDescriptor hw_desc;
-} TalosMetaHeader;
 
 /**
  * Inline parameter storage. The active field is selected by [`ParamValue::kind`].

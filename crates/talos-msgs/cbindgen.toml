@@ -23,7 +23,6 @@ include = [
 ]
 exclude = [
     "MsgHeader",
-    "MetaHeader",
     "HwBufferDescriptor",
     "MemBackend",
     "MetaKind",
