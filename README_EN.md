@@ -296,6 +296,39 @@ priority = 20
 `talos-bench` re-executes itself through `--role` to act as publisher, consumer and chaos target, so
 the board only needs the binary and its working directory — no extra helper process.
 
+## References and acknowledgements
+
+Talos builds on and takes design inspiration from the open-source projects below. The first table lists
+direct runtime dependencies; the second lists architecture, protocol and tooling references whose code
+is not included in this repository. Exact dependency versions live in `Cargo.lock`, and every library
+keeps its upstream license.
+
+### Direct dependencies
+
+| Project | Version | License | Role in Talos |
+| :--- | ---: | :--- | :--- |
+| [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2) | 0.10.1 | MIT OR Apache-2.0 | L1 zero-copy shared-memory pub/sub and WaitSet foundation |
+| [tokio](https://github.com/tokio-rs/tokio) | 1.x | MIT | Async runtime used only by L4 `talos-bridge` |
+| [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) / [futures-util](https://github.com/rust-lang/futures-rs) | 0.21 / 0.3 | MIT / MIT OR Apache-2.0 | Foxglove WebSocket server |
+| [mcap](https://github.com/foxglove/mcap) | 0.26 | MIT | Schema-free record/replay container |
+| [clap](https://github.com/clap-rs/clap) | 4.5 | MIT OR Apache-2.0 | `talos` CLI argument parsing |
+| [serde](https://github.com/serde-rs/serde) / [toml](https://github.com/toml-rs/toml) / [serde_json](https://github.com/serde-rs/json) | 1.0 / 0.9 / 1.0 | MIT OR Apache-2.0 | Topology/profile config and Foxglove message serialization |
+| [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder) | 0.6 | (MIT OR Apache-2.0) AND IJG | Bridge CPU JPEG encoding |
+| [base64](https://github.com/marshallpierce/rust-base64) | 0.22 | MIT OR Apache-2.0 | Foxglove binary message encoding |
+| [libc](https://github.com/rust-lang/libc) / [thiserror](https://github.com/dtolnay/thiserror) / [anyhow](https://github.com/dtolnay/anyhow) | 0.2 / 2.0 / 1.0 | MIT OR Apache-2.0 | Syscalls, error types and error context |
+| [cbindgen](https://github.com/mozilla/cbindgen) | 0.29 | MPL-2.0 | Build-time generation of `talos_abi.h` / `talos_msgs.h` / `talos.h` |
+
+### Design references
+
+| Project | What it informed |
+| :--- | :--- |
+| [ROS 2](https://github.com/ros2/ros2) / [DDS](https://www.dds-foundation.org/) | Topic, QoS, lifecycle and control-plane capability boundaries; Talos collapses these into single-board shared memory and one static binary |
+| [Eclipse iceoryx](https://github.com/eclipse-iceoryx/iceoryx) | Memory-pool, pub/sub and service-discovery model for zero-copy shared-memory middleware |
+| [Foxglove Studio](https://github.com/foxglove/studio) / [Foxglove WebSocket protocol](https://github.com/foxglove/ws-protocol) | Bypass visualization protocol, schema selection and browser-side rendering offload |
+| [MCAP](https://mcap.dev/) | Self-describing message container used by `talos record` / `talos play` |
+| [Rerun](https://github.com/rerun-io/rerun) | Optional v0.2+ remote `connect_grpc` visualization outlet |
+| [Zenoh](https://github.com/eclipse-zenoh/zenoh) | v0.2+ multi-machine and UDP/gateway evolution reference |
+
 ## Documentation and roadmap
 
 - [docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md): full architecture, four red lines,

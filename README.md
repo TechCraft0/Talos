@@ -268,6 +268,37 @@ priority = 20
 `talos-bench` 会以 `--role` 方式重新执行自身来充当发布者、消费者与混沌目标，因此板端只需保留该二进制与其工作目录，
 无需额外辅助进程。
 
+## 参考与致谢
+
+Talos 的实现与设计参考了以下开源项目。第一张表是运行时直接依赖；第二张表是架构、协议与工具链层面的设计参考，
+Talos 不包含其源码。所有依赖的具体版本以 `Cargo.lock` 为准，许可证遵循各上游仓库。
+
+### 直接依赖
+
+| 项目 | 版本 | 许可证 | 在 Talos 中的用途 |
+| :--- | ---: | :--- | :--- |
+| [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2) | 0.10.1 | MIT OR Apache-2.0 | L1 共享内存零拷贝发布/订阅与 WaitSet 事件底座 |
+| [tokio](https://github.com/tokio-rs/tokio) | 1.x | MIT | 仅 L4 `talos-bridge` 使用的异步运行时 |
+| [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) / [futures-util](https://github.com/rust-lang/futures-rs) | 0.21 / 0.3 | MIT / MIT OR Apache-2.0 | Foxglove WebSocket 服务端 |
+| [mcap](https://github.com/foxglove/mcap) | 0.26 | MIT | 无 Schema 录制与回放容器 |
+| [clap](https://github.com/clap-rs/clap) | 4.5 | MIT OR Apache-2.0 | `talos` CLI 参数解析 |
+| [serde](https://github.com/serde-rs/serde) / [toml](https://github.com/toml-rs/toml) / [serde_json](https://github.com/serde-rs/json) | 1.0 / 0.9 / 1.0 | MIT OR Apache-2.0 | 拓扑与 Profile 配置、Foxglove 消息序列化 |
+| [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder) | 0.6 | (MIT OR Apache-2.0) AND IJG | Bridge CPU JPEG 编码 |
+| [base64](https://github.com/marshallpierce/rust-base64) | 0.22 | MIT OR Apache-2.0 | Foxglove 二进制消息编码 |
+| [libc](https://github.com/rust-lang/libc) / [thiserror](https://github.com/dtolnay/thiserror) / [anyhow](https://github.com/dtolnay/anyhow) | 0.2 / 2.0 / 1.0 | MIT OR Apache-2.0 | 系统调用、错误类型与错误上下文 |
+| [cbindgen](https://github.com/mozilla/cbindgen) | 0.29 | MPL-2.0 | 构建期生成 `talos_abi.h` / `talos_msgs.h` / `talos.h` |
+
+### 设计参考
+
+| 项目 | 参考点 |
+| :--- | :--- |
+| [ROS 2](https://github.com/ros2/ros2) / [DDS](https://www.dds-foundation.org/) | 话题、QoS、生命周期与控制面的能力边界；Talos 以单板共享内存与单一静态二进制收敛这些能力 |
+| [Eclipse iceoryx](https://github.com/eclipse-iceoryx/iceoryx) | 共享内存零拷贝中间件的内存池、发布订阅与服务发现模型 |
+| [Foxglove Studio](https://github.com/foxglove/studio) / [Foxglove WebSocket protocol](https://github.com/foxglove/ws-protocol) | 旁路可视化协议、schema 选择与浏览器端渲染卸载 |
+| [MCAP](https://mcap.dev/) | 自描述消息容器格式，用于 `talos record` / `talos play` |
+| [Rerun](https://github.com/rerun-io/rerun) | v0.2+ 可选远程 `connect_grpc` 可视化出口 |
+| [Zenoh](https://github.com/eclipse-zenoh/zenoh) | v0.2+ 多机协同与 UDP/网关转发的演进参考 |
+
 ## 文档与路线图
 
 - [docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md)：完整架构、四条红线、验收标准与 v0.2+ 演进边界
