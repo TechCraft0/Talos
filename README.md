@@ -5,22 +5,24 @@ ARM64 edge boards (RK3588, Jetson Orin Nano). It targets the single-board, multi
 communication and control plane that is usually hidden under ROS 2 + DDS, while keeping the
 framework itself small enough to reason about and audit.
 
-> **Status: v0.1 architecture rewrite, Phase 2 (L1) functionally complete.**
+> **Status: v0.1 architecture rewrite, Phase 3 (L2) functionally complete.**
 > The zero-allocation gate is accounted for Talos-side code; iceoryx2 0.10.1's per-loan
-> chunk handle allocation is documented below and awaits a Phase 3 decision.
+> chunk handle allocation is documented below. `Bypass` uses the accepted
+> "receive → loan → single memcpy → send" pass-through for v0.1.
 > The previous v0.3 prototype is preserved by the `v0.3.0` git tag; this branch intentionally
 > starts from a clean L0 contract and rebuilds the runtime in the Phase 2–5 order.
 
 The full architecture, red lines, acceptance thresholds and roadmap are in
 [docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md).
 
-## Phase 1–2 deliverables
+## Phase 1–3 deliverables
 
 | Crate | Responsibility | Runtime dependencies |
 | :--- | :--- | :--- |
 | `talos-abi` | 64-byte `MsgHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
 | `talos-msgs` | Standard fixed and dynamic message contracts (`Imu`, `Odometry`, `Detection2DArray`, `Image`, `PointCloud`, `Tensor`) | `talos-abi` only |
 | `talos-core` | iceoryx2 transport, WaitSet executor, four-state lifecycle, wiring, control plane and telemetry | `talos-abi`, `iceoryx2`, `libc`, `thiserror` |
+| `talos-cli` | Single `talos` binary: supervisor + type-agnostic diagnostics + MCAP record/play | `talos-abi`, `talos-core`, `iceoryx2`, `clap`, `serde`/`toml`, `mcap`, `libc` |
 | `talos-example-minimal` | 40-line Rust node template | `talos-core`, `talos-msgs` |
 
 Both crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
@@ -65,7 +67,66 @@ cargo test --workspace
 [`crates/talos-msgs/tests/c_header_layout.c`](crates/talos-msgs/tests/c_header_layout.c)
 with `-Wall -Wextra -Werror` as both C11 and C++20.
 
-Expected test count after Phase 2: **18 tests** (8 ABI + 5 message-layout + 5 core/runtime).
+Expected test count after Phase 3: **21 tests** (8 ABI + 5 message-layout + 5 core/runtime
++ 3 CLI gate tests).
+
+## Talos CLI (L2)
+
+`cargo build -p talos-cli` produces a single static `talos` binary. It never links
+`talos-msgs`: `list`, `hz`, `top`, `ctl`, `record` and `play` introspect each topic through
+`talos-abi::MsgHeader` plus the iceoryx2 `AttributeSet` and static type details, using the
+gateway markers (`CustomPayloadMarker` / `CustomHeaderMarker`).
+
+```bash
+talos up profile.toml [--only cam,det]     # supervisor with PGID + PR_SET_PDEATHSIG
+talos list                                  # topics, type names/hashes, payload specs, pub/sub counts
+talos hz /cam_front/image --latency         # header-only rate/drop/P50/P99 IPC latency
+talos top                                   # 1 Hz telemetry: state, WaitSet cycle, RSS
+talos ctl detector pause                    # pause | resume | bypass | set k=v
+talos record --topic /cam_front/image --output run.mcap --duration 10
+talos play run.mcap --rate 1
+```
+
+`topology.toml` declares nodes; `profile.toml` selects a subset and binds deployment details:
+
+```toml
+# topology.toml
+[[node]]
+name = "camera"
+command = ["/opt/talos/bin/camera"]
+restart = "on-failure"      # never | on-failure | always
+backoff_ms = 100
+max_backoff_ms = 5000
+
+[node.env]
+LOG_LEVEL = "info"
+
+[node.remap]
+image_in = "/cam_front/image"
+
+[node.params]
+exposure = 1.5
+
+# profile.toml
+topology = "topology.toml"
+only = ["camera", "detector"]
+
+[defaults]
+cpus = "0-3"                # also accepts "0,2-3" or "0xF"
+priority = 10
+
+[[node]]
+name = "detector"
+cpus = "2-3"
+priority = 20
+```
+
+The supervisor injects `TALOS_REMAP_*`, `TALOS_PARAM_*`, `TALOS_CPU_MASK` and
+`TALOS_PRIORITY` into each child, reclaims unreferenced `iox2_*` segments from `/dev/shm`
+before start and after exit, and restarts failed nodes with capped exponential backoff.
+`talos record` writes raw `MsgHeader` + shared-memory slices into a standard, uncompressed
+MCAP container; `talos play` rebuilds the service type from channel metadata and replays
+samples at their original timestamp cadence.
 
 ### Phase 2 known limitation
 
@@ -83,15 +144,15 @@ Talos-side extra allocations == 0
 `talos_core::executor::Executor::poll` (receive, callbacks, state transitions, parameter table,
 percentile calculation) is allocation-free after warm-up. The `WaitSet` wait call itself also
 allocates a small `Vec` internally in iceoryx2 0.10.1; the executor's busy fast path avoids it
-while data is pending, and the limitation is tracked for a Phase 5 decision (fork/patch
-iceoryx2 or move to a custom epoll wait set).
+while data is pending. v0.1 deliberately does not fork iceoryx2 for this upstream limitation.
 
 ## Roadmap
 
 - **Phase 1 (done)** — L0 `talos-abi` + `talos-msgs`, C headers and layout gates.
-- **Phase 2 (functional complete)** — L1 `talos-core`: WaitSet executor, QoS, four-state
+- **Phase 2 (done)** — L1 `talos-core`: WaitSet executor, QoS, four-state
   machine, remapping, control plane and allocation accounting tests.
-- **Phase 3** — L2 `talos-cli`: supervisor, diagnostics, MCAP record/play.
+- **Phase 3 (functional complete)** — L2 `talos-cli`: supervisor, process-group cascade,
+  `/dev/shm` reclamation, type-agnostic diagnostics and MCAP record/play.
 - **Phase 4** — L3/L4 `talos-ffi` + `talos-bridge`.
 - **Phase 5** — `talos-bench` and ARM64 acceptance reports.
 

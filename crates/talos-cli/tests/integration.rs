@@ -1,0 +1,424 @@
+//! Phase 3 gate tests: supervisor self-healing, PID/PGID cascade, `/dev/shm`
+//! reclamation and the schema-less MCAP record/play loop.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use iceoryx2::service::static_config::message_type_details::{TypeDetail, TypeVariant};
+use talos_abi::{type_hash, FixedMsg, MetaKind, MsgHeader, TypeHash};
+use talos_cli::observe::{self, RawPublisher, RawSubscriber, TypeDetailsRecord};
+use talos_core::transport::{Publisher, Qos};
+
+const TALOS: &str = env!("CARGO_BIN_EXE_talos");
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("talos-it-{tag}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap();
+}
+
+fn read_pid(path: &Path) -> Option<i32> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only performs an existence/permission check.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn kill(pid: i32, signal: i32) {
+    // SAFETY: best-effort signal delivery to a known test process.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+#[test]
+fn supervisor_restarts_worker_and_cascades_on_sigkill() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("supervisor");
+    let worker_pid = dir.join("worker.pid");
+    let counter = dir.join("counter");
+    write(
+        &dir.join("topology.toml"),
+        &format!(
+            r#"
+[[node]]
+name = "worker"
+command = ["/bin/sh", "-c", "echo $$ > {worker}; exec sleep 1000"]
+restart = "always"
+backoff_ms = 50
+max_backoff_ms = 500
+
+[[node]]
+name = "upstream"
+command = ["/bin/sh", "-c", "i=0; while true; do i=$((i+1)); echo $i > {counter}; sleep 0.02; done"]
+restart = "never"
+"#,
+            worker = worker_pid.display(),
+            counter = counter.display()
+        ),
+    );
+    write(&dir.join("profile.toml"), "topology = \"topology.toml\"\n");
+
+    let mut supervisor = Command::new(TALOS)
+        .arg("up")
+        .arg(dir.join("profile.toml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn talos up")?;
+    let supervisor_pid = supervisor.id() as i32;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || read_pid(&worker_pid).is_some()
+            && fs::read_to_string(&counter).is_ok()),
+        "nodes did not start"
+    );
+    let first_worker = read_pid(&worker_pid).unwrap();
+    let before: u64 = fs::read_to_string(&counter)?.trim().parse()?;
+    assert!(alive(first_worker));
+
+    kill(first_worker, libc::SIGKILL);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            read_pid(&worker_pid).is_some_and(|pid| pid != first_worker && alive(pid))
+        }),
+        "worker was not restarted after SIGKILL"
+    );
+    let second_worker = read_pid(&worker_pid).unwrap();
+    let after: u64 = fs::read_to_string(&counter)?.trim().parse()?;
+    assert!(
+        after > before,
+        "upstream node stalled while the worker was restarted ({before} -> {after})"
+    );
+
+    kill(supervisor_pid, libc::SIGKILL);
+    let _ = supervisor.wait();
+    assert!(
+        wait_until(Duration::from_secs(5), || !alive(first_worker)
+            && !alive(second_worker)),
+        "children survived a SIGKILL of the supervisor"
+    );
+    let frozen: u64 = fs::read_to_string(&counter)?.trim().parse()?;
+    std::thread::sleep(Duration::from_millis(150));
+    let still: u64 = fs::read_to_string(&counter)?.trim().parse()?;
+    assert_eq!(frozen, still, "upstream survived the supervisor");
+    assert!(!alive(supervisor_pid));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn orphan_shm_is_reclaimed_on_next_start() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("shm");
+    let node_pid = dir.join("node.pid");
+    write(
+        &dir.join("topology.toml"),
+        &format!(
+            r#"
+[[node]]
+name = "sleeper"
+command = ["/bin/sh", "-c", "echo $$ > {pid}; exec sleep 1000"]
+restart = "never"
+"#,
+            pid = node_pid.display()
+        ),
+    );
+    write(&dir.join("profile.toml"), "topology = \"topology.toml\"\n");
+    write(&dir.join("empty.toml"), "node = []\n");
+    write(
+        &dir.join("empty-profile.toml"),
+        "topology = \"empty.toml\"\n",
+    );
+
+    let mut supervisor = Command::new(TALOS)
+        .arg("up")
+        .arg(dir.join("profile.toml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    assert!(wait_until(Duration::from_secs(5), || read_pid(&node_pid).is_some()));
+    let child = read_pid(&node_pid).unwrap();
+
+    kill(supervisor.id() as i32, libc::SIGKILL);
+    let _ = supervisor.wait();
+    assert!(wait_until(Duration::from_secs(5), || !alive(child)));
+
+    // Simulate the SIGKILL leftovers: unreferenced iceoryx2 segments.
+    let orphans: Vec<String> = (0..3)
+        .map(|index| {
+            let name = format!("iox2_it_orphan_{}_{}", std::process::id(), index);
+            create_shm(&name);
+            name
+        })
+        .collect();
+    for name in &orphans {
+        assert!(Path::new("/dev/shm").join(name).exists(), "{name} missing");
+    }
+
+    let mut reclaimer = Command::new(TALOS)
+        .arg("up")
+        .arg(dir.join("empty-profile.toml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let cleaned = wait_until(Duration::from_secs(5), || {
+        orphans
+            .iter()
+            .all(|name| !Path::new("/dev/shm").join(name).exists())
+    });
+    kill(reclaimer.id() as i32, libc::SIGTERM);
+    let _ = reclaimer.wait();
+    assert!(cleaned, "orphan /dev/shm segments were not reclaimed");
+    for name in &orphans {
+        assert!(!Path::new("/dev/shm").join(name).exists());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn create_shm(name: &str) {
+    let name = std::ffi::CString::new(format!("/{name}")).unwrap();
+    // SAFETY: valid NUL-terminated name; the returned fd is closed immediately.
+    unsafe {
+        let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600);
+        assert!(
+            fd >= 0,
+            "shm_open failed: {}",
+            std::io::Error::last_os_error()
+        );
+        libc::close(fd);
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+struct FixedSample {
+    header: MsgHeader,
+    value: u64,
+    padding: [u8; 48],
+}
+
+impl TypeHash for FixedSample {
+    const TYPE_NAME: &'static str = "talos.test.FixedSample";
+    const TYPE_HASH: u64 = type_hash(Self::TYPE_NAME);
+}
+
+impl FixedMsg for FixedSample {
+    fn header(&self) -> &MsgHeader {
+        &self.header
+    }
+    fn header_mut(&mut self) -> &mut MsgHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+struct DynamicMeta {
+    width: u32,
+    height: u32,
+    stride: u32,
+    padding: [u8; 52],
+}
+
+impl TypeHash for DynamicMeta {
+    const TYPE_NAME: &'static str = "talos.test.DynamicMeta";
+    const TYPE_HASH: u64 = type_hash(Self::TYPE_NAME);
+}
+
+impl talos_abi::DynamicMsg for DynamicMeta {
+    const META_KIND: MetaKind = MetaKind::Image;
+}
+
+#[test]
+fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("mcap");
+    let output = dir.join("run.mcap");
+    let suffix = std::process::id();
+    let dynamic_topic = format!("/it/mcap/dynamic-{suffix}");
+    let fixed_topic = format!("/it/mcap/fixed-{suffix}");
+
+    let node = observe::create_node("it-mcap")?;
+    let details = TypeDetailsRecord {
+        payload: TypeDetail::__internal_new_from_parts(TypeVariant::Dynamic, "[u8]", 1, 64)
+            .unwrap(),
+        user_header: TypeDetail::__internal_new_from_parts(TypeVariant::FixedSize, "()", 0, 1)
+            .unwrap(),
+    };
+    let dynamic_publisher = RawPublisher::open_or_create(
+        &node,
+        &dynamic_topic,
+        &details,
+        Some(DynamicMeta::TYPE_NAME),
+        Some(DynamicMeta::TYPE_HASH),
+    )?;
+    let mut fixed_publisher =
+        Publisher::<FixedSample>::create(&node, &fixed_topic, Qos::Sensor, 11)?;
+
+    let mut recorder = Command::new(TALOS)
+        .arg("record")
+        .arg("--topic")
+        .arg(format!("{dynamic_topic},{fixed_topic}"))
+        .arg("--output")
+        .arg(&output)
+        .arg("--duration")
+        .arg("2")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn talos record")?;
+
+    // Let the recorder attach its Sensor subscriptions before injecting samples.
+    std::thread::sleep(Duration::from_millis(600));
+
+    let mut expected_dynamic = Vec::new();
+    for index in 0..20u64 {
+        let mut raw = vec![0u8; 128 + 8];
+        let header = MsgHeader::new(DynamicMeta::TYPE_HASH, index, observe::monotonic_ns());
+        // SAFETY: `raw` is 136 bytes and correctly sized for a header plus payload.
+        unsafe {
+            std::ptr::write_unaligned(raw.as_mut_ptr().cast::<MsgHeader>(), header);
+        }
+        raw[128..].copy_from_slice(&index.to_le_bytes());
+        dynamic_publisher.send_raw(&raw)?;
+        expected_dynamic.push(raw);
+
+        let sample = FixedSample {
+            header: MsgHeader::default(),
+            value: index,
+            padding: [0; 48],
+        };
+        fixed_publisher.send(&sample)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let recorded = wait_with_timeout(&mut recorder, Duration::from_secs(10))?;
+    assert!(recorded, "talos record did not exit after --duration");
+    assert!(output.exists(), "MCAP file was not created");
+
+    let dynamic_subscriber = RawSubscriber::open_sensor(&node, &dynamic_topic, &details)?;
+    let fixed_info = observe::scan_topics(&node)?
+        .into_iter()
+        .find(|topic| topic.name == fixed_topic)
+        .context("fixed topic vanished")?;
+    let fixed_subscriber = RawSubscriber::open_sensor(&node, &fixed_topic, &fixed_info.details)?;
+
+    let mut player = Command::new(TALOS)
+        .arg("play")
+        .arg(&output)
+        .arg("--rate")
+        .arg("1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn talos play")?;
+
+    let mut dynamic_seqs = Vec::new();
+    let mut fixed_values = Vec::new();
+    let mut first_receive: Option<Instant> = None;
+    let mut last_receive: Option<Instant> = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut player_done = false;
+    let mut idle = Instant::now();
+    while Instant::now() < deadline {
+        let mut progressed = false;
+        while let Some(sample) = dynamic_subscriber.receive()? {
+            let raw = observe::sample_bytes(&sample);
+            let header = observe::read_header(raw).context("dynamic header")?;
+            dynamic_seqs.push(header.seq);
+            assert_eq!(
+                &raw[128..],
+                &(header.seq).to_le_bytes(),
+                "dynamic payload corrupted in roundtrip"
+            );
+            progressed = true;
+        }
+        while let Some(sample) = fixed_subscriber.receive()? {
+            let raw = observe::sample_bytes(&sample);
+            let header = observe::read_header(raw).context("fixed header")?;
+            let value = u64::from_ne_bytes(raw[64..72].try_into().unwrap());
+            fixed_values.push(value);
+            assert_eq!(header.seq, value, "fixed sequence mismatch");
+            progressed = true;
+        }
+        if progressed {
+            let now = Instant::now();
+            first_receive.get_or_insert(now);
+            last_receive = Some(now);
+            idle = now;
+        }
+        if player_done && idle.elapsed() > Duration::from_millis(500) {
+            break;
+        }
+        if !player_done {
+            player_done = player.try_wait()?.is_some();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if player.try_wait()?.is_none() {
+        kill(player.id() as i32, libc::SIGKILL);
+        let _ = player.wait();
+    }
+
+    assert_eq!(dynamic_seqs.len(), 20, "dynamic replay count mismatch");
+    assert_eq!(fixed_values.len(), 20, "fixed replay count mismatch");
+    assert_eq!(dynamic_seqs, (0..20).collect::<Vec<_>>());
+    assert_eq!(fixed_values, (0..20).collect::<Vec<_>>());
+    let span = last_receive.context("no playback samples")?
+        - first_receive.context("no playback samples")?;
+    assert!(
+        span >= Duration::from_millis(250),
+        "playback ignored original timestamps (span {span:?})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if child.try_wait()?.is_none() {
+        kill(child.id() as i32, libc::SIGKILL);
+        let _ = child.wait();
+        bail!("process {} did not exit in time", child.id());
+    }
+    Ok(true)
+}
