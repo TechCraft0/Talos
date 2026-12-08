@@ -4,3 +4,6 @@
 *.rbl
 *.mcap
 *.bag
+
+__pycache__/
+*.pyc
