@@ -53,7 +53,15 @@ impl TypeHash for Imu {
     const TYPE_NAME: &'static str = "talos.msgs.Imu";
     const TYPE_HASH: u64 = type_hash("talos.msgs.Imu");
 }
-impl FixedMsg for Imu {}
+impl FixedMsg for Imu {
+    fn header(&self) -> &MsgHeader {
+        &self.header
+    }
+
+    fn header_mut(&mut self) -> &mut MsgHeader {
+        &mut self.header
+    }
+}
 
 /// Odometry sample (track A, 192 bytes).
 #[repr(C, align(64))]
@@ -97,7 +105,15 @@ impl TypeHash for Odometry {
     const TYPE_NAME: &'static str = "talos.msgs.Odometry";
     const TYPE_HASH: u64 = type_hash("talos.msgs.Odometry");
 }
-impl FixedMsg for Odometry {}
+impl FixedMsg for Odometry {
+    fn header(&self) -> &MsgHeader {
+        &self.header
+    }
+
+    fn header_mut(&mut self) -> &mut MsgHeader {
+        &mut self.header
+    }
+}
 
 /// One 2D detection box (28 bytes).
 #[repr(C)]
@@ -157,7 +173,15 @@ impl TypeHash for Detection2DArray {
     const TYPE_NAME: &'static str = "talos.msgs.Detection2DArray";
     const TYPE_HASH: u64 = type_hash("talos.msgs.Detection2DArray");
 }
-impl FixedMsg for Detection2DArray {}
+impl FixedMsg for Detection2DArray {
+    fn header(&self) -> &MsgHeader {
+        &self.header
+    }
+
+    fn header_mut(&mut self) -> &mut MsgHeader {
+        &mut self.header
+    }
+}
 
 /// Pixel format code stored in [`Image::pixel_format`].
 #[repr(u16)]

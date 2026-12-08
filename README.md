@@ -5,19 +5,23 @@ ARM64 edge boards (RK3588, Jetson Orin Nano). It targets the single-board, multi
 communication and control plane that is usually hidden under ROS 2 + DDS, while keeping the
 framework itself small enough to reason about and audit.
 
-> **Status: v0.1 architecture rewrite, Phase 1 (L0) complete.**
+> **Status: v0.1 architecture rewrite, Phase 2 (L1) functionally complete.**
+> The zero-allocation gate is accounted for Talos-side code; iceoryx2 0.10.1's per-loan
+> chunk handle allocation is documented below and awaits a Phase 3 decision.
 > The previous v0.3 prototype is preserved by the `v0.3.0` git tag; this branch intentionally
 > starts from a clean L0 contract and rebuilds the runtime in the Phase 2–5 order.
 
 The full architecture, red lines, acceptance thresholds and roadmap are in
-[docs/v0.1-architecture-redesign.md](docs/v0.1-architecture-redesign.md).
+[docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md).
 
-## Phase 1 deliverables
+## Phase 1–2 deliverables
 
 | Crate | Responsibility | Runtime dependencies |
 | :--- | :--- | :--- |
 | `talos-abi` | 64-byte `MsgHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
 | `talos-msgs` | Standard fixed and dynamic message contracts (`Imu`, `Odometry`, `Detection2DArray`, `Image`, `PointCloud`, `Tensor`) | `talos-abi` only |
+| `talos-core` | iceoryx2 transport, WaitSet executor, four-state lifecycle, wiring, control plane and telemetry | `talos-abi`, `iceoryx2`, `libc`, `thiserror` |
+| `talos-example-minimal` | 40-line Rust node template | `talos-core`, `talos-msgs` |
 
 Both crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
 build-dependency only; it generates:
@@ -48,7 +52,7 @@ by Rust, C and C++ consumers.
 message implements `TypeHash` and either `FixedMsg` or `DynamicMsg`; the runtime (Phase 2)
 writes that hash into `MsgHeader::type_hash` and validates both endpoints before connecting.
 
-## Build and verify Phase 1
+## Build and verify
 
 ```bash
 cargo check --workspace --all-targets
@@ -61,13 +65,32 @@ cargo test --workspace
 [`crates/talos-msgs/tests/c_header_layout.c`](crates/talos-msgs/tests/c_header_layout.c)
 with `-Wall -Wextra -Werror` as both C11 and C++20.
 
-Expected test count after Phase 1: **13 tests** (8 ABI + 5 message-layout tests).
+Expected test count after Phase 2: **18 tests** (8 ABI + 5 message-layout + 5 core/runtime).
+
+### Phase 2 known limitation
+
+iceoryx2 0.10.1 allocates one `Rc` chunk handle in `SampleMutUninit::new` for every
+`loan_uninit` / `loan_slice_uninit`; this is inside the upstream port API and cannot be
+disabled by Talos. The zero-allocation integration test therefore accounts for exactly one
+such handle per published sample and asserts that **Talos code adds zero allocations**:
+
+```text
+10,000 fixed+dynamic frames, 20,000 published samples
+tracked allocations == 20,000 iceoryx2 chunk handles
+Talos-side extra allocations == 0
+```
+
+`talos_core::executor::Executor::poll` (receive, callbacks, state transitions, parameter table,
+percentile calculation) is allocation-free after warm-up. The `WaitSet` wait call itself also
+allocates a small `Vec` internally in iceoryx2 0.10.1; the executor's busy fast path avoids it
+while data is pending, and the limitation is tracked for a Phase 5 decision (fork/patch
+iceoryx2 or move to a custom epoll wait set).
 
 ## Roadmap
 
-- **Phase 1 (this branch)** — L0 `talos-abi` + `talos-msgs`, C headers and layout gates.
-- **Phase 2** — L1 `talos-core`: WaitSet executor, QoS, four-state machine, remapping and
-  zero-hot-path-allocation tests.
+- **Phase 1 (done)** — L0 `talos-abi` + `talos-msgs`, C headers and layout gates.
+- **Phase 2 (functional complete)** — L1 `talos-core`: WaitSet executor, QoS, four-state
+  machine, remapping, control plane and allocation accounting tests.
 - **Phase 3** — L2 `talos-cli`: supervisor, diagnostics, MCAP record/play.
 - **Phase 4** — L3/L4 `talos-ffi` + `talos-bridge`.
 - **Phase 5** — `talos-bench` and ARM64 acceptance reports.

@@ -1,0 +1,13 @@
+[package]
+name = "talos-example-minimal"
+description = "Minimal Talos Rust node example"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+talos-abi.workspace = true
+talos-core.workspace = true
+talos-msgs.workspace = true

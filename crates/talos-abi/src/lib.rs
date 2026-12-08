@@ -428,16 +428,49 @@ pub trait TypeHash {
 }
 
 /// Marker for fixed-size, strong-typed messages (track A).
-pub trait FixedMsg: TypeHash {}
+///
+/// The first field of every implementor must be a [`MsgHeader`]; the accessors below make
+/// that contract explicit so the runtime can stamp sequence numbers and timestamps without
+/// knowing the concrete message type.
+pub trait FixedMsg: TypeHash {
+    /// Returns the message header.
+    fn header(&self) -> &MsgHeader;
+    /// Returns the message header mutably.
+    fn header_mut(&mut self) -> &mut MsgHeader;
+}
 
 /// Marker for dynamic-slice messages (track B).
 ///
 /// A `DynamicMsg` value is the 64-byte metadata block placed at byte offset
 /// [`MSG_HEADER_SIZE`], immediately followed by the raw payload at
-/// [`DYNAMIC_PAYLOAD_OFFSET`].
-pub trait DynamicMsg: TypeHash {
+/// [`DYNAMIC_PAYLOAD_OFFSET`]. Implementors must be `#[repr(C, align(64))]` with a size of
+/// exactly [`META_HEADER_SIZE`].
+pub trait DynamicMsg: TypeHash + Copy {
     /// Metadata interpretation used by diagnostics and runtime validation.
     const META_KIND: MetaKind;
+
+    /// Encodes the 64-byte metadata block for placement at offset 64.
+    fn meta_bytes(&self) -> [u8; META_HEADER_SIZE]
+    where
+        Self: Sized,
+    {
+        debug_assert_eq!(size_of::<Self>(), META_HEADER_SIZE);
+        // SAFETY: implementors guarantee a 64-byte `#[repr(C)]` layout; the destination is
+        // a byte array with no invalid bit patterns.
+        unsafe { core::mem::transmute_copy(self) }
+    }
+
+    /// Decodes the 64-byte metadata block.
+    fn from_meta_bytes(bytes: &[u8; META_HEADER_SIZE]) -> Self
+    where
+        Self: Sized,
+    {
+        debug_assert_eq!(size_of::<Self>(), META_HEADER_SIZE);
+        // SAFETY: implementors guarantee a 64-byte `#[repr(C)]` layout and the bytes were
+        // produced by the same ABI contract. `read_unaligned` tolerates the byte-array
+        // alignment of the source.
+        unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) }
+    }
 }
 
 /// FNV-1a 64-bit hash used for stable type names.
