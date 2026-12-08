@@ -1,24 +1,44 @@
 # Talos
 
-**Talos** is a lightweight, real-time, zero-copy robot runtime for resource-constrained
-ARM64 edge boards (RK3588, Jetson Orin Nano). It targets the single-board, multi-process
-communication and control plane that is usually hidden under ROS 2 + DDS, while keeping the
-framework itself small enough to reason about and audit.
+<p align="center">
+  <img src="assets/header.svg" alt="Talos — Zero-Copy Edge Robotics & Autonomous Driving Runtime" width="100%">
+</p>
 
-> **Status: v0.1 complete — Phases 1–5 delivered.**
-> L0 ABI/messages, L1 runtime, L2 CLI, L3 FFI, L4 bridge and the Phase 5 synthetic
-> benchmark suite are all in place, with the full workspace gate and the host benchmark
-> acceptance report recorded in [docs/BENCHMARK_V0_1.md](docs/BENCHMARK_V0_1.md).
-> The zero-allocation gate is accounted for Talos-side code; iceoryx2 0.10.1's per-loan
-> chunk handle allocation is documented below. `Bypass` uses the accepted
-> "receive → loan → single memcpy → send" pass-through for v0.1.
-> The previous v0.3 prototype is preserved by the `v0.3.0` git tag; this branch intentionally
-> starts from a clean L0 contract and rebuilds the runtime in the Phase 2–5 order.
+<p align="center">
+  <a href="https://github.com/TechCraft0/Talos/releases/tag/v0.1.0"><img alt="Release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-F74C00?style=flat-square"></a>
+  <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-0F172A?style=flat-square">
+  <img alt="Rust 2021" src="https://img.shields.io/badge/rust-2021-FF7A33?style=flat-square">
+  <img alt="Platform x86_64 / ARM64" src="https://img.shields.io/badge/platform-x86__64%20%2F%20ARM64-00D4FF?style=flat-square">
+</p>
 
-The full architecture, red lines, acceptance thresholds and roadmap are in
-[docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md).
+<p align="center">
+  <b>简体中文</b> | <a href="README_EN.md">English</a>
+</p>
 
-## v0.1 architecture
+**Talos** 是面向资源受限 ARM64 边缘板卡（RK3588、Jetson Orin Nano）的轻量实时零拷贝机器人运行时。
+它只专注一件事：把单板内多进程共享内存通信、生命周期编排与可观测控制面做到极致轻，
+在高频感知、端侧模型推理与实时控制链路上替代臃肿的 ROS 2 + DDS。
+
+## 为什么选择 Talos
+
+Talos 的设计宗旨可以凝练为四个词：**轻量、极速、极低资源占用、完全可替代**。
+
+- **轻量**：核心只提供通信、状态机、编排与诊断原语，不内置业务算法、不绑定传感器、不在板端运行重型 GUI。
+- **极速**：共享内存零拷贝直通，`commit` 到订阅端拿到视图的 1080p 单向延迟 P50 为 1 µs、P99 为 2 µs。
+- **极低资源占用**：空载纯 Rust 节点稳态 `VmRSS` 仅 **4.59 MB**，stripped `talos` 二进制 **3.76 MB**，热路径 Talos 附加堆分配 **0**。
+- **完全可替代**：以单一静态二进制完成拓扑拉起、类型驱动诊断、MCAP 录制回放与 Foxglove 旁路推流，覆盖 ROS 2 + DDS 的单机常用链路。
+
+它面向的是**单块计算板卡内的多进程实时数据面**：相机、IMU、点云、检测框与控制指令在进程间以共享内存零拷贝流动，
+生命周期、参数、状态与诊断由统一控制面托管。仓库只保留最小多语言接入模板与合成压测套件，真实算法与桌面工具留在外部仓。
+
+### 四条架构红线
+
+1. **严格单向依赖（DAG）**：下层绝不感知上层；`talos-core` 与 `talos-cli` 零业务消息依赖，`talos-msgs` 只依赖 `talos-abi`。
+2. **热路径零附加堆分配**：节点进入 `Running` 后，Talos 侧的附加 `alloc_count` 必须为 `0`；唯一例外是 iceoryx2 0.10.1 每次 loan 固定的一次 chunk handle `Rc`。
+3. **核心层 0 `tokio`、0 网络栈**：跨机通信、图像编码与远程可视化全部隔离在独立进程 `talos-bridge` 中，核心运行时零 `tokio`、零网络、零 `toml`/`serde` 解析。
+4. **旁路观测零反压**：所有诊断与可视化均以 `Qos::Sensor` 慢消费者身份挂载；PC 端断流、卡顿或崩溃绝不反压上游传感器与控制链路。
+
+## 全景架构
 
 ```text
 L3/L4   talos-ffi (C99 / C++20 / Python)        talos-bridge (Foxglove WS + JPEG)
@@ -34,103 +54,113 @@ L0      talos-abi   64-B MsgHeader, errors, node states, control commands
                      |
         ============ shared memory (/dev/shm, iceoryx2 zero-copy ports) ============
 
-talos-bench (Phase 5) sits above all of them: it depends on
-talos-abi / talos-msgs / talos-core / talos-cli / talos-bridge and is
-never linked into the runtime crates.
+talos-bench 位于所有层之上：仅作为评估二进制依赖 L0–L4，绝不反向污染运行时库。
 ```
 
-## Phase 1–5 deliverables
+| 层级 | 模块 | 核心职责 | 运行时依赖 |
+| :--- | :--- | :--- | :--- |
+| **L0 契约** | `talos-abi` | 64 字节 `MsgHeader`、错误码、节点状态、控制指令、硬件缓冲区描述符 | **无**（`no_std` 兼容） |
+| **L0 消息** | `talos-msgs` | `Imu`、`Odometry`、`Detection2DArray`、`Image`、`PointCloud`、`Tensor` | `talos-abi` |
+| **L1 运行时** | `talos-core` | iceoryx2 零拷贝传输、单线程 `WaitSet`、四态生命周期、Remapping、控制面、1 Hz 遥测、类型无关字节视图 | `talos-abi`、`iceoryx2`、`libc`、`thiserror` |
+| **L2 编排诊断** | `talos-cli` | 单一 `talos` 二进制：Supervisor、类型驱动诊断、MCAP 录制回放 | `talos-abi`、`talos-core`、`clap`、`serde`/`toml`、`mcap`、`libc` |
+| **L3 跨语言** | `talos-ffi` | C99 ABI（`libtalos_ffi.so`/`.a` + `talos.h`）、Header-only C++20 `talos.hpp`、Python `ctypes`/`memoryview` 绑定 | `talos-abi`、`talos-core`、`libc`、`thiserror` |
+| **L4 旁路桥接** | `talos-bridge` | 白名单采样、CPU JPEG 缩放、Foxglove WebSocket 推流，独立进程按需启动 | `talos-abi`、`talos-core`、`talos-msgs`、`tokio`、`tokio-tungstenite`、`serde_json`、`base64`、`jpeg-encoder` |
+| **顶层评估** | `talos-bench` | 合成压测：资源足迹、IPC 延迟与扇出、负载隔离、控制面/混沌、LOC 审计 | `talos-abi`、`talos-msgs`、`talos-core`、`libc`、`anyhow` |
+| **最小示例** | `talos-example-minimal` | 27 行有效代码的 Rust 节点模板 | `talos-core`、`talos-msgs` |
 
-| Crate | Responsibility | Runtime dependencies |
-| :--- | :--- | :--- |
-| `talos-abi` | 64-byte `MsgHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
-| `talos-msgs` | Standard fixed and dynamic message contracts (`Imu`, `Odometry`, `Detection2DArray`, `Image`, `PointCloud`, `Tensor`) | `talos-abi` only |
-| `talos-core` | iceoryx2 transport, WaitSet executor, four-state lifecycle, wiring, control plane, telemetry and type-agnostic byte transport | `talos-abi`, `iceoryx2`, `libc`, `thiserror` |
-| `talos-cli` | Single `talos` binary: supervisor + type-agnostic diagnostics + MCAP record/play | `talos-abi`, `talos-core`, `iceoryx2`, `clap`, `serde`/`toml`, `mcap`, `libc` |
-| `talos-ffi` | Pure C99 ABI (`libtalos_ffi.so`/`.a` + `talos.h`), header-only C++20 `talos.hpp`, Python `ctypes`/`memoryview` binding | `talos-abi`, `talos-core`, `libc`, `thiserror` |
-| `talos-bridge` | Isolated bypass process: whitelisted sampling, CPU JPEG scaling, Foxglove WebSocket | `talos-abi`, `talos-core`, `talos-msgs`, `tokio`, `tokio-tungstenite`, `serde_json`, `base64`, `jpeg-encoder` |
-| `talos-bench` | Phase 5 top-level acceptance harness: synthetic footprint, IPC latency/fan-out, load isolation, control-plane/chaos, LOC audit | `talos-abi`, `talos-msgs`, `talos-core`, `libc`, `anyhow` |
-| `talos-example-minimal` | 40-line Rust node template | `talos-core`, `talos-msgs` |
+### 双轨零拷贝内存模型
 
-Only `talos-bridge` links `tokio`, a network stack and an image codec; it runs as a separate
-process and adds zero cost when it is not started.
-
-Both L0 crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
-build-dependency only; it generates:
-
-- `crates/talos-abi/include/talos_abi.h`
-- `crates/talos-msgs/include/talos_msgs.h`
-- `crates/talos-ffi/include/talos.h`
-
-`crates/talos-ffi/include/talos.hpp` is the hand-written, header-only C++20 RAII wrapper.
-
-### Memory contract
-
-Track A (fixed messages) is `#[repr(C, align(64))]` and begins with a 64-byte `MsgHeader`.
-Track B (dynamic image/point-cloud/tensor payloads) uses:
+轨道 A（定长消息）为 `#[repr(C, align(64))]`，首个字段即 `MsgHeader`；轨道 B（图像 / 点云 / 张量）使用
+`loan_slice_uninit` 申请单块连续共享内存：
 
 ```text
-0..64      MsgHeader     64 B
-64..128    MetaHeader    64 B, concrete type such as talos_msgs::Image
-128..128+N payload       N B, 64-B aligned
+0   .. 64      MsgHeader    64 B，magic / type_hash / seq / timestamp_ns / payload_len
+64  .. 128     MetaHeader   64 B，如 Image 的 width / height / stride / pixel_format
+128 .. 128+N   Payload      原始字节流，起始地址天然 64 字节对齐，可直接包装为零拷贝视图
 ```
 
-The 64-byte metadata block (`Image`, `PointCloud`, `Tensor`) carries explicit
-dimensions/stride/format and reserves the DMA-BUF/NVMM fields for later evolution; no
-resolution or sensor-specific name is hardcoded in the message crate. The concrete metadata
-type is identified by `MsgHeader::type_hash`, so the same bytes are interpreted identically
-by Rust, C and C++ consumers.
+具体元数据类型由 `MsgHeader::type_hash`（FNV-1a 64）标识，Rust、C、C++ 与 Python 对同一段字节的解释完全一致。
+v0.1 固定使用 `mem_backend = ShmInline`，并在 ABI 中预留 `DmaBuf`/`NVMM` 描述符槽位。
 
-### Type hashes
+## 实测基准（v0.1.0）
 
-`talos_abi::type_hash` is a const FNV-1a 64-bit hash over a stable type name. Every concrete
-message implements `TypeHash` and either `FixedMsg` or `DynamicMsg`; the runtime (Phase 2)
-writes that hash into `MsgHeader::type_hash` and validates both endpoints before connecting.
+以下数据来自 `cargo run --release -p talos-bench -- --report`，宿主机为 x86_64 / Intel Core i7-14700。
+全部负载在内存中合成，不依赖任何数据集、Bag/MCAP 或模型权重。
 
-## Build and verify
+| 验收维度 | 关键实测 | 架构红线 | 结果 |
+| :--- | :--- | :--- | :---: |
+| 资源足迹 | 空载 `VmRSS` **4.59 MB**；稳态 RSS 增长 **0 KB**；stripped `talos` **3.76 MB** | < 8 MB / = 0 / < 15 MB | PASS |
+| 热路径分配 | Talos 附加分配 **0**（1000 帧） | = 0 | PASS |
+| IPC 延迟 | 64 B `Imu` P99 **3 µs**；7.3 KB 检测 P99 **3 µs**；1080p P99 **2 µs**；4K P99 **10 µs**；100k 点云 P99 **1 µs** | 小消息 P99 < 150 µs；1080p P99 < 250 µs | PASS |
+| 1 → 4 扇出 | P99 **114 µs** vs 同轮询单订阅 **106 µs**，增幅 **7.5%** | < 15% | PASS |
+| 高负载隔离 | 发布抖动 **0.006%**；快消费接收率 **100%**；框架单核 CPU **0.00%** | < 0.5% / 100% / < 2% | PASS |
+| 控制面 | Pause/Resume/Bypass/SetParam P99 **1073–1096 µs** | P99 < 2 ms | PASS |
+| 混沌自愈 | `kill -9` 子节点恢复 **60 ms**；`kill -9` 主进程残留 **0**；`/dev/shm` 回收 **100%** | < 500 ms / = 0 / 100% | PASS |
+| 接入摩擦度 | Rust **27** 行、C++ **59** 行、Python **44** 行 | < 50 / < 60 / < 60 | PASS |
+
+完整明细、测试拓扑与判定口径见 [docs/BENCHMARK_V0_1.md](docs/BENCHMARK_V0_1.md)；
+架构红线与验收标准的原始定义见 [docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md)。
+
+## 快速上手
+
+### 环境要求
+
+- Linux（x86_64 开发机，或 RK3588 / Jetson Orin Nano 等 ARM64 板卡）
+- Rust stable（2021 edition）与 Cargo
+- 可用的 `/dev/shm`（iceoryx2 共享内存端口依赖）
+- 可选：C/C++ 工具链（FFI 示例）、Python 3（Python 绑定）
+
+### 构建与门禁
 
 ```bash
+cargo build --release --workspace
+
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-./scripts/check_headers.sh
+cargo fmt --all -- --check
+./scripts/check_headers.sh        # 生成并校验 C11 / C++20 头文件布局
 ```
 
-`check_headers.sh` builds the C headers and compiles the L0 layout assertions plus
-[`crates/talos-ffi/tests/c_header_layout.c`](crates/talos-ffi/tests/c_header_layout.c) and
-[`crates/talos-ffi/tests/cpp_header_layout.cpp`](crates/talos-ffi/tests/cpp_header_layout.cpp)
-with `-Wall -Wextra -Werror` as both C11 and C++20. It covers `talos_abi.h`, `talos_msgs.h`,
-`talos.h` and `talos.hpp`.
-
-Expected test count: **23 tests** (8 ABI + 5 message-layout + 5 core/runtime + 3 CLI gate
-tests + 1 cross-language FFI + 1 bridge isolation). Phase 5 adds the `talos-bench` binary
-rather than new unit tests.
-
-## Talos CLI (L2)
-
-`cargo build -p talos-cli` produces a single static `talos` binary. It never links
-`talos-msgs`: `list`, `hz`, `top`, `ctl`, `record` and `play` introspect each topic through
-`talos-abi::MsgHeader` plus the iceoryx2 `AttributeSet` and static type details, using the
-gateway markers (`CustomPayloadMarker` / `CustomHeaderMarker`).
+### 全链路命令
 
 ```bash
-talos up profile.toml [--only cam,det]     # supervisor with PGID + PR_SET_PDEATHSIG
-talos list                                  # topics, type names/hashes, payload specs, pub/sub counts
-talos hz /cam_front/image --latency         # header-only rate/drop/P50/P99 IPC latency
-talos top                                   # 1 Hz telemetry: state, WaitSet cycle, RSS
-talos ctl detector pause                    # pause | resume | bypass | set k=v
+# 1. 声明式拉起拓扑（Supervisor + PGID + PR_SET_PDEATHSIG）
+./target/release/talos up profile.toml
+
+# 2. 诊断：话题、频率、延迟、资源
+talos list
+talos hz /cam_front/image --latency
+talos top
+
+# 3. 控制面：暂停 / 恢复 / 旁路 / 热更新参数
+talos ctl detector pause
+talos ctl detector resume
+talos ctl detector bypass
+talos ctl detector set exposure=2.0
+
+# 4. 无 Schema 录制与回放（MCAP）
 talos record --topic /cam_front/image --output run.mcap --duration 10
 talos play run.mcap --rate 1
+
+# 5. 旁路可视化：浏览器打开 ws://127.0.0.1:8765
+cargo run --release -p talos-bridge -- --topics /cam_front/image,/det_out --fps 5
+
+# 6. 合成压测
+cargo run --release -p talos-bench -- --quick    # CI 快速验证
+cargo run --release -p talos-bench -- --report   # 完整报告写入 docs/BENCHMARK_V0_1.md
 ```
 
-`topology.toml` declares nodes; `profile.toml` selects a subset and binds deployment details:
+`talos` 未加入 `PATH` 时可用 `./target/release/talos`；`up` 支持 `--only cam,det` 只启动拓扑子集。
+
+### 拓扑与 Profile 示例
 
 ```toml
-# topology.toml
+# topology.toml：声明节点、重启策略、环境变量、重映射与初始参数
 [[node]]
 name = "camera"
 command = ["/opt/talos/bin/camera"]
-restart = "on-failure"      # never | on-failure | always
+restart = "on-failure"        # never | on-failure | always
 backoff_ms = 100
 max_backoff_ms = 5000
 
@@ -143,12 +173,12 @@ image_in = "/cam_front/image"
 [node.params]
 exposure = 1.5
 
-# profile.toml
+# profile.toml：选择子集并绑定部署细节
 topology = "topology.toml"
 only = ["camera", "detector"]
 
 [defaults]
-cpus = "0-3"                # also accepts "0,2-3" or "0xF"
+cpus = "0-3"                  # 也支持 "0,2-3" 或 "0xF"
 priority = 10
 
 [[node]]
@@ -157,114 +187,48 @@ cpus = "2-3"
 priority = 20
 ```
 
-The supervisor injects `TALOS_REMAP_*`, `TALOS_PARAM_*`, `TALOS_CPU_MASK` and
-`TALOS_PRIORITY` into each child, reclaims unreferenced `iox2_*` segments from `/dev/shm`
-before start and after exit, and restarts failed nodes with capped exponential backoff.
-`talos record` writes raw `MsgHeader` + shared-memory slices into a standard, uncompressed
-MCAP container; `talos play` rebuilds the service type from channel metadata and replays
-samples at their original timestamp cadence.
+Supervisor 会向子进程注入 `TALOS_REMAP_*`、`TALOS_PARAM_*`、`TALOS_CPU_MASK` 与 `TALOS_PRIORITY`，
+在启动前与退出后回收未被引用的 `iox2_*` 共享内存段，并按指数退避重启失败节点。
 
-## C / C++ / Python FFI (L3)
+## 跨语言接入
 
-`cargo build -p talos-ffi` produces `libtalos_ffi.so`, `libtalos_ffi.a` and `talos.h`.
-Opaque handles (`TalosNode`, `TalosPub`, `TalosSub`, `TalosSample`) plus plain `int32_t`
-status codes cross the boundary; no Rust-only type is exposed and payloads are never copied:
+Talos 的跨语言边界不复制载荷：`talos_pub_loan_bytes` 返回共享内存可写裸指针（`0..64` 头、`64..128` 元数据、`128..` 载荷），
+`talos_sub_take` 返回只读头与载荷视图，`talos_sample_release` 释放样本。Python 侧通过 `memoryview` 直接映射同一段内存。
 
-- `talos_pub_loan_bytes` → writable shared-memory pointer (header stamped at 0, 64-byte
-  metadata at 64, payload at 128) and `talos_pub_commit`.
-- `talos_sub_take` → read-only `TalosMsgHeader` + payload pointers, then
-  `talos_sample_release`.
-- `talos_node_state`, `talos_node_set_param_*`, `talos_node_get_param_*`,
-  `talos_node_resolve_topic`.
-
-Each node starts a background thread that serves `/_talos/ctl/<node>` and the 1 Hz telemetry
-heartbeat, so external nodes inherit remapping, parameters and the control plane.
+| 语言 | 入口 | 有效代码 | 说明 |
+| :--- | :--- | ---: | :--- |
+| Rust | [examples/rust-minimal/src/main.rs](examples/rust-minimal/src/main.rs) | 27 行 | 最小 Publisher / Subscriber 节点 |
+| C ABI | [crates/talos-ffi/include/talos.h](crates/talos-ffi/include/talos.h) | - | 不透明句柄 + `int32_t` 状态码 |
+| C++20 | [crates/talos-ffi/examples/cpp_pubsub.cpp](crates/talos-ffi/examples/cpp_pubsub.cpp) | 59 行 | Header-only RAII 包装 `talos.hpp` |
+| Python | [crates/talos-ffi/examples/python_pubsub.py](crates/talos-ffi/examples/python_pubsub.py) | 44 行 | `ctypes` + `memoryview` 零拷贝 |
 
 ```bash
+# C++：编译并运行发布端
 cargo build -p talos-ffi
 c++ -std=c++20 -I crates/talos-ffi/include -I crates/talos-msgs/include \
     -I crates/talos-abi/include crates/talos-ffi/examples/cpp_pubsub.cpp \
     -L target/debug -ltalos_ffi -lpthread -ldl -lm -o /tmp/cpp_pubsub
 LD_LIBRARY_PATH=target/debug /tmp/cpp_pubsub pub
+
+# Python：运行订阅端
 PYTHONPATH=crates/talos-ffi/python TALOS_FFI_LIB=$PWD/target/debug/libtalos_ffi.so \
     python3 crates/talos-ffi/examples/python_pubsub.py sub
 ```
 
-The `cross_language` integration test compiles the C++ example and runs both directions
-(C++ → Python and Python → C++), validating a 1920×1080 BGR image (6,220,800 payload bytes)
-without any transport copy.
+`cargo test -p talos-ffi --test cross_language` 会编译 C++ 示例并跑通 C++ → Python 与 Python → C++ 双向
+1920×1080 BGR 图像（6,220,800 字节载荷）零拷贝交换。
 
-## Bypass bridge (L4)
+### 热路径零分配口径
 
-```bash
-cargo run -p talos-bridge -- --topics /cam_front/image,/det_out --fps 5
-# open ws://127.0.0.1:8765 in Foxglove Studio
-```
+iceoryx2 0.10.1 在每次 `loan_uninit` / `loan_slice_uninit` 时会在上游端口 API 内部分配一个 chunk handle `Rc`，
+Talos 无法关闭。零分配测试因此按“总分配数 == 样本 loan 数”审计，并断言 **Talos 代码附加分配为 0**。
+`Executor::poll` 的回调、状态迁移、参数表与百分位统计在预热后均不分配；v0.1 不为该上游限制 fork iceoryx2。
 
-The bridge is a separate process and the only crate that links `tokio`, a network stack and
-an image codec. It attaches with `Qos::Sensor` (latest sample wins) and decimates to the
-requested fps. `FrameEncoder` hides the codec; v0.1 ships a CPU nearest-neighbour downscale
-plus JPEG and reserves the Rockchip MPP / Jetson NVJPEG slot. `MsgHeader::type_hash` selects
-the Foxglove schema: `CompressedImage` (images/JPEG and pre-compressed payloads),
-`PointCloud`, `PoseInFrame` (odometry) and `ImageAnnotations` (detections). All clients share
-a bounded broadcast ring: a stalled or disconnected PC lags and drops frames instead of
-backpressuring publishers.
-
-### Phase 2 known limitation
-
-iceoryx2 0.10.1 allocates one `Rc` chunk handle in `SampleMutUninit::new` for every
-`loan_uninit` / `loan_slice_uninit`; this is inside the upstream port API and cannot be
-disabled by Talos. The zero-allocation integration test therefore accounts for exactly one
-such handle per published sample and asserts that **Talos code adds zero allocations**:
-
-```text
-10,000 fixed+dynamic frames, 20,000 published samples
-tracked allocations == 20,000 iceoryx2 chunk handles
-Talos-side extra allocations == 0
-```
-
-`talos_core::executor::Executor::poll` (receive, callbacks, state transitions, parameter table,
-percentile calculation) is allocation-free after warm-up. The `WaitSet` wait call itself also
-allocates a small `Vec` internally in iceoryx2 0.10.1; the executor's busy fast path avoids it
-while data is pending. v0.1 deliberately does not fork iceoryx2 for this upstream limitation.
-
-## Synthetic benchmark (Phase 5)
-
-`talos-bench` is the top-level acceptance harness. It needs **no dataset, bag/MCAP or model
-weights**: every image, point cloud, IMU sample and detection array is synthesised in
-memory, so the same command runs on an x86 dev box and on ARM64 edge boards.
-
-```bash
-cargo run --release -p talos-bench -- --quick     # CI smoke test (~seconds)
-cargo run --release -p talos-bench -- --report    # full run, writes docs/BENCHMARK_V0_1.md
-cargo run --release -p talos-bench -- --report --idle-secs 30 --load-secs 60
-```
-
-The five chapters map 1:1 to chapter 4 of
-[docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md):
-
-1. **Footprint & determinism** — idle `VmRSS`, steady-state RSS growth, Talos-side hot-path
-   allocations and stripped `talos` / `talos-bridge` sizes.
-2. **IPC latency & fan-out** — cross-process `commit` → zero-copy view P50/P99/Max for 64 B
-   `Imu`, 7.3 KB `Detection2DArray`, 6.2 MB 1080p RGB, 24.8 MB 4K RGB and 1.6 MB 100 k-point
-   `PointCloud`, plus the 1 → 4 subscriber fan-out P99 increase.
-3. **Load & isolation** — 60 Hz 4K publisher with a fast consumer, a 200 ms-stalled slow
-   consumer and a `talos-bridge` stream: publisher jitter, fast-consumer delivery rate and
-   `talos-core` single-core CPU.
-4. **Control plane & chaos** — `Pause`/`Resume`/`Bypass`/`SetParam` P50/P99, `kill -9`
-   child auto-restart latency, and residual children plus `/dev/shm` reclamation after
-   `kill -9` of `talos up`.
-5. **LOC audit** — effective (non-comment, non-blank) line count of the `examples/`
-   Rust, C++ and Python templates against the 50/60-line red lines.
-
-The current host results and pass/fail verdicts are in
-[docs/BENCHMARK_V0_1.md](docs/BENCHMARK_V0_1.md).
-
-## ARM64 cross-compilation and on-board validation
+## ARM64 交叉编译与板端实测
 
 ```bash
 rustup target add aarch64-unknown-linux-gnu
-sudo apt install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu   # Debian/Ubuntu host
+sudo apt install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu   # Debian / Ubuntu 宿主机
 
 export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
@@ -273,38 +237,51 @@ export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
 cargo build --release --target aarch64-unknown-linux-gnu --workspace
 ```
 
-Or pin the linker in `.cargo/config.toml`:
+也可在 `.cargo/config.toml` 固定链接器：
 
 ```toml
 [target.aarch64-unknown-linux-gnu]
 linker = "aarch64-linux-gnu-gcc"
 ```
 
-Copy `target/aarch64-unknown-linux-gnu/release/{talos,talos-bridge,talos-bench,libtalos_ffi.so}`
-and the generated headers to the board (RK3588 / Jetson Orin Nano), then run the board-side
-acceptance directly:
+将 `target/aarch64-unknown-linux-gnu/release/` 下的 `talos`、`talos-bridge`、`talos-bench`、`libtalos_ffi.so`
+与生成的头文件复制到板卡，即可在板端复跑验收：
 
 ```bash
-./talos-bench --report            # regenerates BENCHMARK_V0_1.md with board numbers
-./talos list                      # smoke-check shared-memory topics
+./talos-bench --report     # 以板端数据重新生成 BENCHMARK_V0_1.md
+./talos list               # 冒烟检查共享内存话题
 ```
 
-`talos-bench` re-executes its own binary for publisher/consumer/chaos roles, so keep the
-copied binary and its CWD on the board; no cross-process helper is required.
+板端 CPU 绑核与实时优先级通过 `profile.toml` 声明，无需改业务代码：
 
-## Roadmap
+```toml
+[defaults]
+cpus = "0-3"        # 小核集群；大核可写 "4-7"
+priority = 10
 
-- **Phase 1 (done)** — L0 `talos-abi` + `talos-msgs`, C headers and layout gates.
-- **Phase 2 (done)** — L1 `talos-core`: WaitSet executor, QoS, four-state
-  machine, remapping, control plane and allocation accounting tests.
-- **Phase 3 (done)** — L2 `talos-cli`: supervisor, process-group cascade,
-  `/dev/shm` reclamation, type-agnostic diagnostics and MCAP record/play.
-- **Phase 4 (done)** — L3 `talos-ffi` (C99 ABI, C++20 `talos.hpp`, Python zero-copy binding)
-  and L4 `talos-bridge` (whitelisted sampling, CPU JPEG, Foxglove WebSocket).
-- **Phase 5 (done)** — `talos-bench` synthetic acceptance suite (footprint, IPC latency and
-  fan-out, load isolation, control-plane/chaos recovery, LOC audit) plus the host benchmark
-  report in [docs/BENCHMARK_V0_1.md](docs/BENCHMARK_V0_1.md) and ARM64 validation guidance.
+[[node]]
+name = "detector"
+cpus = "4-7"        # RK3588 / Orin Nano 大核
+priority = 20
+```
+
+`talos-bench` 会以 `--role` 方式重新执行自身来充当发布者、消费者与混沌目标，因此板端只需保留该二进制与其工作目录，
+无需额外辅助进程。
+
+## 文档与路线图
+
+- [docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md)：完整架构、四条红线、验收标准与 v0.2+ 演进边界
+- [docs/BENCHMARK_V0_1.md](docs/BENCHMARK_V0_1.md)：当前宿主机五维压测明细与判定
+- [README_EN.md](README_EN.md)：英文镜像文档
+
+| 阶段 | 状态 | 交付 |
+| :--- | :---: | :--- |
+| Phase 1 | 完成 | L0 `talos-abi` + `talos-msgs`、C 头文件与布局门禁 |
+| Phase 2 | 完成 | L1 `talos-core`：WaitSet、四态机、Remapping、控制面、零分配审计 |
+| Phase 3 | 完成 | L2 `talos-cli`：Supervisor、进程组级联、`/dev/shm` 回收、MCAP |
+| Phase 4 | 完成 | L3 `talos-ffi` 与 L4 `talos-bridge` |
+| Phase 5 | 完成 | `talos-bench` 五维合成压测、宿主机基线报告与 ARM64 指引 |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — 见 [LICENSE](LICENSE)。
