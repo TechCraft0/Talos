@@ -7,6 +7,7 @@ members = [
     "crates/talos-cli",
     "crates/talos-ffi",
     "crates/talos-bridge",
+    "crates/talos-bench",
     "examples/rust-minimal",
 ]
 

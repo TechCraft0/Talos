@@ -1455,6 +1455,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "talos-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "talos-abi",
+ "talos-core",
+ "talos-msgs",
+]
+
+[[package]]
 name = "talos-bridge"
 version = "0.1.0"
 dependencies = [

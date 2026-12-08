@@ -1,0 +1,19 @@
+[package]
+name = "talos-bench"
+description = "Talos v0.1 synthetic benchmark suite (no external datasets or model weights)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "talos-bench"
+path = "src/main.rs"
+
+[dependencies]
+talos-abi.workspace = true
+talos-msgs.workspace = true
+talos-core.workspace = true
+anyhow.workspace = true
+libc.workspace = true

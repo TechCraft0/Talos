@@ -284,7 +284,6 @@ impl<M: DynamicMsg + fmt::Debug + 'static> DynamicPublisher<M> {
                 payload.len(),
                 self.node_id,
             );
-            ptr::write_unaligned(destination.cast::<MsgHeader>(), header);
             ptr::copy_nonoverlapping(
                 metadata.meta_bytes().as_ptr(),
                 destination.add(MSG_HEADER_SIZE),
@@ -297,6 +296,10 @@ impl<M: DynamicMsg + fmt::Debug + 'static> DynamicPublisher<M> {
                     payload.len(),
                 );
             }
+            // Stamp the publish timestamp after the producer-side copy: subscribers measure
+            // "commit -> zero-copy view" latency, not the producer's memcpy cost.
+            header.timestamp_ns = monotonic_ns();
+            ptr::write_unaligned(destination.cast::<MsgHeader>(), header);
             let sample = sample.assume_init();
             sample.send().map_err(ipc_error)?;
         }
@@ -324,12 +327,13 @@ impl<M: DynamicMsg + fmt::Debug + 'static> DynamicPublisher<M> {
                 payload.len(),
                 self.node_id,
             );
-            ptr::write_unaligned(destination.cast::<MsgHeader>(), header);
             ptr::copy_nonoverlapping(
                 raw.as_ptr().add(MSG_HEADER_SIZE),
                 destination.add(MSG_HEADER_SIZE),
                 raw.len() - MSG_HEADER_SIZE,
             );
+            header.timestamp_ns = monotonic_ns();
+            ptr::write_unaligned(destination.cast::<MsgHeader>(), header);
             let sample = sample.assume_init();
             sample.send().map_err(ipc_error)?;
         }
