@@ -1,204 +1,74 @@
 # Talos
 
-**Talos** is a minimal, real-time, zero-copy robot communication framework written in
-100% Rust. It provides a ROS 2-style API (`Node` / `Publisher` / `Subscriber` / `Timer` /
-QoS) on top of [iceoryx2](https://iceoryx2.io/) shared memory, with no ROS installation and no
-ROS/C++ build stack.
+**Talos** is a lightweight, real-time, zero-copy robot runtime for resource-constrained
+ARM64 edge boards (RK3588, Jetson Orin Nano). It targets the single-board, multi-process
+communication and control plane that is usually hidden under ROS 2 + DDS, while keeping the
+framework itself small enough to reason about and audit.
 
-Current release: **v0.3.0** (Ubuntu 22.04 Docker simulation environment, real-time latency
-validation, Livox bag replay and Rerun visualization).
+> **Status: v0.1 architecture rewrite, Phase 1 (L0) complete.**
+> The previous v0.3 prototype is preserved by the `v0.3.0` git tag; this branch intentionally
+> starts from a clean L0 contract and rebuilds the runtime in the Phase 2–5 order.
 
-## Why Talos
+The full architecture, red lines, acceptance thresholds and roadmap are in
+[docs/v0.1-architecture-redesign.md](docs/v0.1-architecture-redesign.md).
 
-- **Zero-copy by design** — payloads are written directly into loaned shared memory with
-  `Publisher::loan_uninit()` + `ptr::write` / `ptr::copy_nonoverlapping`, then published
-  without a heap or IPC copy. The 15 MiB `Image2448x2048` frame is never materialized on the
-  stack.
-- **Single-process-like latency across processes** — system-wide `CLOCK_MONOTONIC`
-  timestamps and iceoryx2 `WaitSet` event handling, measured down to a few microseconds in
-  the real-time container configuration below.
-- **No async runtime in the core** — `Node::spin()` is driven by the native iceoryx2
-  `WaitSet`; `talos-core` does not pull in tokio.
-- **ROS 1 bag replay** — a pure-Rust reader for the Livox ROS 1 bags replays IMU, camera and
-  LiDAR streams (`bag_player`).
-- **Rerun visualization** — `talos_viz` streams the three sensor topics to a local Rerun
-  Viewer or a `.rrd` file.
-- **One-command field simulation** — `talos launch` starts a multi-node graph with colored
-  output prefixes and graceful SIGTERM shutdown.
+## Phase 1 deliverables
 
-## Workspace
+| Crate | Responsibility | Runtime dependencies |
+| :--- | :--- | :--- |
+| `talos-abi` | 64-byte `MsgHeader` / `MetaHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
+| `talos-msgs` | Standard fixed and dynamic message contracts (`Imu`, `Odometry`, `Detection2DArray`, `Image`, `PointCloud`, `Tensor`) | `talos-abi` only |
 
-```text
-crates/
-  talos-msgs/     #[repr(C)] zero-copy message definitions (ZeroCopySend)
-  talos-core/     Node, Publisher, Subscriber, Timer, QoS, WaitSet executor
-  talos-cli/      `talos launch`, `talos list`, `talos hz`
-examples/
-  sensor_sim/     100 Hz IMU + 30 Hz 640x480 camera simulator
-  algo_sim/       latency statistics + /cmd/vel control publisher
-  bag_player/     Livox ROS 1 bag replay (IMU 170 Hz, image 2 Hz, LiDAR 10 Hz)
-  talos_viz/      Rerun 3D point cloud / 2D camera / IMU scalar charts
-docker/           Ubuntu 22.04 real-time simulation image
-config/           launch.toml, launch_bag.toml
-scripts/          verify_v01.sh, rt_latency.sh, bag inspection tool
-```
+Both crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
+build-dependency only; it generates:
 
-### Core design
+- `crates/talos-abi/include/talos_abi.h`
+- `crates/talos-msgs/include/talos_msgs.h`
+
+### Memory contract
+
+Track A (fixed messages) is `#[repr(C, align(64))]` and begins with a 64-byte `MsgHeader`.
+Track B (dynamic image/point-cloud/tensor payloads) uses:
 
 ```text
-application
-   │  Node / Publisher / Subscriber / Timer
-   ▼
-talos-core  ── iceoryx2 WaitSet + PUB/SUB services + companion Event services
-   │
-   ▼
-iceoryx2 shared memory (/dev/shm)
+0..64      MsgHeader     64 B
+64..128    MetaHeader    64 B
+128..128+N payload       N B, 64-B aligned
 ```
 
-`Qos::Sensor` uses a one-sample subscriber queue with safe overflow (latest frame wins and a
-slow consumer never blocks the publisher). `Qos::Reliable` keeps a 16-sample queue for control
-commands. The core supports up to 8 publishers/subscribers per service.
+The 64-byte metadata blocks (`TalosImage`, `TalosPointCloud`, `TalosTensor`) carry explicit
+dimensions/stride/format and reserve the DMA-BUF/NVMM fields for later evolution; no
+resolution or sensor-specific name is hardcoded in the message crate.
 
-## Docker quick start
+### Type hashes
 
-Requirements: Linux, Docker Engine with Compose v2, and enough disk for the Rust dependency
-cache. The image is based on `ubuntu:22.04` and installs stable Rust (rustc >= 1.89),
-`cargo-clippy`, `rustfmt`, `pkg-config`, `libssl-dev`, `clang`, `procps` and `util-linux`.
+`talos_abi::type_hash` is a const FNV-1a 64-bit hash over a stable type name. Every concrete
+message implements `TypeHash` and either `FixedMsg` or `DynamicMsg`; the runtime (Phase 2)
+writes that hash into `MsgHeader::type_hash` and validates both endpoints before connecting.
 
-```bash
-# Build the simulation image
-docker compose build
-
-# Enter the container (bind-mounted workspace, persistent Cargo cache/target volumes)
-docker compose run --rm sim bash
-```
-
-Inside the container:
+## Build and verify Phase 1
 
 ```bash
-cargo test --workspace
-cargo build --release --workspace
-./scripts/verify_v01.sh        # 30 s RSS + 12 s latency baseline
-./scripts/rt_latency.sh        # SCHED_FIFO 80 + PM-QoS real-time latency test
-```
-
-The container is configured with:
-
-- `shm_size: 2gb` — enough for the 15 MiB image service and 24k-point clouds;
-- `cap_add: SYS_NICE`, `ulimits.rtprio: 99`, `ulimits.memlock: -1`;
-- `/dev/cpu_dma_latency` passed through for C-state PM-QoS control;
-- named volumes for `cargo-registry`, `cargo-git` and `target` (no repeated downloads, no
-  root-owned build artifacts in the host tree).
-
-> If Docker Hub / apt / rustup are only reachable through a local HTTP proxy, the compose
-> build forwards `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the host.
-
-## Real-time latency validation
-
-The standard `verify_v01.sh` intentionally uses the default scheduler. On the development
-desktop it passes 5 of 6 acceptance groups; only the IMU P99 red line is missed:
-
-| Run | IMU P50 | IMU P99 | IMU Max | Image P50 | Image P99 | Image Max |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `verify_v01.sh` baseline | 38.5 µs | 152.1 µs | 7312.9 µs* | 30.4 µs | 147.9 µs | 160.0 µs |
-| `rt_latency.sh` (RT + PM QoS) | **12.2 µs** | **27.1 µs** | **90.7 µs** | **10.6 µs** | **22.3 µs** | **64.1 µs** |
-
-\* Baseline Max includes process startup; the P99 is the relevant red-line metric.
-
-`rt_latency.sh` runs `algo_sim` and `sensor_sim` with:
-
-```bash
-chrt -f 80 taskset -c 16 ./target/release/sensor_sim
-chrt -f 80 taskset -c 20 ./target/release/algo_sim
-```
-
-and pins deepest CPU idle state to C0 via `/dev/cpu_dma_latency` for the duration of the
-test. With SCHED_FIFO but without PM QoS, IMU P99 remained around 133–136 µs on this
-desktop: real-time scheduling alone does not remove C-state wake-up tails. The PM-QoS
-device plus dedicated physical cores brings P99 comfortably under the 100 µs requirement.
-
-Measurements were taken in the v0.3 container on an Intel i7-14700 host with 2 GiB
-`/dev/shm`; absolute numbers depend on the host and its background load.
-
-## Launching nodes
-
-### Simulated sensor + three algorithm nodes
-
-```bash
-talos launch config/launch.toml
-```
-
-This starts `sensor_sim` plus `algo_sim_1..3`, with colored `[node]` prefixes, multiplexed
-stdout/stderr, and SIGTERM shutdown on Ctrl+C.
-
-### Livox bag playback + Rerun visualization
-
-Place the data archives under `data/` (git-ignored), extract the Livox ROS 1 bags, then:
-
-```bash
-talos launch config/launch_bag.toml
-```
-
-This starts `bag_player` (looping the first Livox bag) and `talos_viz`. `talos_viz` opens a
-Rerun Viewer by default; use `--rrd <path>` for headless recordings:
-
-```bash
-talos_viz --rrd /tmp/talos.rrd --img-scale 0.5
-```
-
-Install a matching Viewer (0.28.2) with:
-
-```bash
-pipx install rerun-sdk==0.28.2
-# or
-cargo install rerun-cli --version 0.28.2 --locked
-```
-
-If the Viewer cannot be started, `talos_viz` falls back to `talos_viz_fallback.rrd`.
-
-### Inspection commands
-
-```bash
-talos list                         # active iceoryx2 services
-talos list --all                   # include internal talos-notify/* event services
-talos hz /sensor/imu               # auto-detect payload type
-talos hz /sensor/cam_front         # Image2448x2048
-talos hz /sensor/lidar             # PointCloud24k
-talos hz /cmd/vel --type twist
-```
-
-## Sensor data
-
-The v0.2 Livox replay uses the real ROS 1 data in `data/extracted/livox_ros1`:
-
-| Topic | Message | Rate | Notes |
-| :--- | :--- | ---: | :--- |
-| `/livox/imu` | `sensor_msgs/Imu` | ~170 Hz average (200 Hz active) | 5 ms `Header.stamp` cadence with gaps |
-| `/image` | `sensor_msgs/Image` | ~2.07 Hz | 2448×2048 bgr8, 15,040,512 B/frame |
-| `/livox/points` | `sensor_msgs/PointCloud2` | ~10 Hz | 24,000 points max, 22 B/point |
-
-`bag_player` anchors each topic at its first bag-record position and uses the sensor
-`Header.stamp` deltas for cadence; raw bag record timestamps for IMU are compressed into
-write bursts and do not reflect the real 200 Hz stream. Published Talos frames carry a fresh
-`CLOCK_MONOTONIC` timestamp.
-
-## Tests
-
-The workspace currently has 25 tests:
-
-```bash
-cargo test --workspace
+cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+cargo test --workspace
+./scripts/check_headers.sh
 ```
 
-- `talos-msgs`: C layout, size/offset and `ZeroCopySend`/`IceoryxSend` bounds for all
-  messages, including the 15 MiB image and 24k-point cloud.
-- `talos-core`: single-process QoS/timer/loan paths and cross-process SIGINT/SIGTERM +
-  `/dev/shm` cleanup.
-- Examples: timer/CLI/statistics helpers.
-- Integration: `scripts/verify_v01.sh` covers the six SPEC acceptance groups; `scripts/rt_latency.sh`
-  covers the real-time latency run.
+`check_headers.sh` builds the C headers and compiles
+[`crates/talos-msgs/tests/c_header_layout.c`](crates/talos-msgs/tests/c_header_layout.c),
+which asserts the C sizes/alignments/offsets with `cc -Wall -Wextra -Werror`.
+
+Expected test count after Phase 1: **14 tests** (9 ABI + 5 message-layout tests).
+
+## Roadmap
+
+- **Phase 1 (this branch)** — L0 `talos-abi` + `talos-msgs`, C headers and layout gates.
+- **Phase 2** — L1 `talos-core`: WaitSet executor, QoS, four-state machine, remapping and
+  zero-hot-path-allocation tests.
+- **Phase 3** — L2 `talos-cli`: supervisor, diagnostics, MCAP record/play.
+- **Phase 4** — L3/L4 `talos-ffi` + `talos-bridge`.
+- **Phase 5** — `talos-bench` and ARM64 acceptance reports.
 
 ## License
 

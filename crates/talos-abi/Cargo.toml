@@ -1,0 +1,12 @@
+[package]
+name = "talos-abi"
+description = "Talos L0 ABI contract: 64-byte headers, control primitives and hardware buffer descriptors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+cbindgen.workspace = true

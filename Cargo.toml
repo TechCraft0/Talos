@@ -1,25 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/talos-abi",
     "crates/talos-msgs",
-    "crates/talos-core",
-    "crates/talos-cli",
-    "examples/sensor_sim",
-    "examples/algo_sim",
-    "examples/bag_player",
-    "examples/talos_viz",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
-iceoryx2 = { version = "0.10.1", default-features = false, features = ["std"] }
+talos-abi = { path = "crates/talos-abi" }
 talos-msgs = { path = "crates/talos-msgs" }
-talos-core = { path = "crates/talos-core" }
+cbindgen = { version = "0.29.4", default-features = false }
 
 [profile.release]
 lto = "thin"

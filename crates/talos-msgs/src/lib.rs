@@ -1,266 +1,489 @@
-//! Zero-copy message definitions for Talos.
+//! Talos L0 standard message contracts.
 //!
-//! Every cross-process type is `#[repr(C)]` so its ABI can later be exposed through
-//! `cbindgen` / `PyO3`, and derives [`ZeroCopySend`] so it can be loaned directly from
-//! iceoryx2 shared memory. The derive itself is the compile-time guard against heap
-//! types: `String`, `Vec`, `Box` and `HashMap` do not implement `ZeroCopySend`, so a
-//! struct containing them cannot be derived here.
+//! This crate only depends on [`talos_abi`] and contains no runtime, transport, sensor or
+//! dataset-specific logic. Types are split into the two tracks from the architecture:
+//!
+//! * **Track A (fixed)**: [`Imu`], [`Odometry`] and [`Detection2DArray`] are
+//!   `#[repr(C, align(64))]` values beginning with a [`MsgHeader`].
+//! * **Track B (dynamic)**: [`Image`], [`PointCloud`] and [`Tensor`] are 64-byte metadata
+//!   blocks placed at byte offset 64 of the shared-memory message; the raw payload starts
+//!   at [`talos_abi::DYNAMIC_PAYLOAD_OFFSET`].
+//!
+//! No message hardcodes a resolution, point count or camera name. Dynamic payload sizes are
+//! chosen at loan time by the core runtime.
 
-use core::fmt;
+#![cfg_attr(not(test), no_std)]
+#![deny(missing_docs)]
 
-use iceoryx2::prelude::ZeroCopySend;
+use talos_abi::{
+    type_hash, DynamicMsg, FixedMsg, HwBufferDescriptor, MetaKind, MsgHeader, TypeHash,
+};
 
-/// Common header carried by every Talos message.
-#[repr(C)]
-#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq, Eq)]
-#[type_name("talos_msgs/MsgHeader")]
-pub struct MsgHeader {
-    /// Monotonically increasing sequence number, per publisher.
-    pub seq: u64,
-    /// Monotonic clock timestamp (nanoseconds) taken at the moment of send.
-    pub timestamp_ns: u64,
-}
+/// Maximum number of detections in one [`Detection2DArray`].
+pub const MAX_DETECTIONS: usize = 256;
 
-/// Inertial measurement: 3-axis accelerometer and 3-axis gyroscope.
-#[repr(C)]
-#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq)]
-#[type_name("talos_msgs/ImuMsg")]
-pub struct ImuMsg {
+/// Inertial measurement sample (track A, 128 bytes).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Imu {
+    /// Talos message header.
     pub header: MsgHeader,
+    /// Linear acceleration in m/s².
     pub accel: [f32; 3],
+    /// Angular velocity in rad/s.
     pub gyro: [f32; 3],
+    /// Reserved for future fields and explicit 64-byte tail alignment.
+    pub reserved: [u8; 40],
 }
 
-/// Planar velocity command for the chassis.
-#[repr(C)]
-#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq)]
-#[type_name("talos_msgs/TwistCmd")]
-pub struct TwistCmd {
-    pub header: MsgHeader,
-    pub linear_x: f32,
-    pub linear_y: f32,
-    pub angular_z: f32,
-}
-
-/// Raw RGB camera frame, 640x480x3 (~900KB) for high-bandwidth zero-copy verification.
-#[repr(C)]
-#[derive(ZeroCopySend, Clone, Copy, PartialEq)]
-#[type_name("talos_msgs/Image640x480")]
-pub struct Image640x480 {
-    pub header: MsgHeader,
-    pub width: u32,
-    pub height: u32,
-    pub data: [u8; Self::DATA_LEN],
-}
-
-impl Image640x480 {
-    pub const WIDTH: u32 = 640;
-    pub const HEIGHT: u32 = 480;
-    pub const CHANNELS: u32 = 3;
-    pub const DATA_LEN: usize =
-        Self::WIDTH as usize * Self::HEIGHT as usize * Self::CHANNELS as usize;
-}
-
-// iceoryx2's loan API requires `Payload: Debug`; a derived impl would dump ~900KB of pixels
-// into the log, so only a summary is printed.
-impl fmt::Debug for Image640x480 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Image640x480")
-            .field("header", &self.header)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("data_len", &self.data.len())
-            .finish()
+impl Imu {
+    /// Creates an IMU message around an existing header.
+    pub const fn new(header: MsgHeader, accel: [f32; 3], gyro: [f32; 3]) -> Self {
+        Self {
+            header,
+            accel,
+            gyro,
+            reserved: [0; 40],
+        }
     }
 }
 
-/// One 3D point with intensity, 16 bytes.
+impl TypeHash for Imu {
+    const TYPE_NAME: &'static str = "talos.msgs.Imu";
+    const TYPE_HASH: u64 = type_hash("talos.msgs.Imu");
+}
+impl FixedMsg for Imu {}
+
+/// Odometry sample (track A, 192 bytes).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Odometry {
+    /// Talos message header.
+    pub header: MsgHeader,
+    /// Position in metres.
+    pub position: [f64; 3],
+    /// Orientation quaternion `[x, y, z, w]`.
+    pub orientation: [f64; 4],
+    /// Linear velocity in m/s.
+    pub linear_velocity: [f64; 3],
+    /// Angular velocity in rad/s.
+    pub angular_velocity: [f64; 3],
+    /// Reserved for future fields and explicit 64-byte tail alignment.
+    pub reserved: [u8; 24],
+}
+
+impl Odometry {
+    /// Creates an odometry message around an existing header.
+    pub const fn new(
+        header: MsgHeader,
+        position: [f64; 3],
+        orientation: [f64; 4],
+        linear_velocity: [f64; 3],
+        angular_velocity: [f64; 3],
+    ) -> Self {
+        Self {
+            header,
+            position,
+            orientation,
+            linear_velocity,
+            angular_velocity,
+            reserved: [0; 24],
+        }
+    }
+}
+
+impl TypeHash for Odometry {
+    const TYPE_NAME: &'static str = "talos.msgs.Odometry";
+    const TYPE_HASH: u64 = type_hash("talos.msgs.Odometry");
+}
+impl FixedMsg for Odometry {}
+
+/// One 2D detection box (28 bytes).
 #[repr(C)]
-#[derive(ZeroCopySend, Debug, Clone, Copy, PartialEq)]
-#[type_name("talos_msgs/PointXYZI")]
-pub struct PointXYZI {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Detection2D {
+    /// Left coordinate in pixels.
     pub x: f32,
+    /// Top coordinate in pixels.
     pub y: f32,
-    pub z: f32,
-    pub intensity: f32,
+    /// Box width in pixels.
+    pub width: f32,
+    /// Box height in pixels.
+    pub height: f32,
+    /// Detection confidence in `[0, 1]`.
+    pub score: f32,
+    /// Application-defined class identifier.
+    pub class_id: u32,
+    /// Application-defined track identifier.
+    pub track_id: u32,
 }
 
-/// Fixed-capacity LiDAR frame for the Livox bag (24,000 points max, ~384KB).
-///
-/// `count` is the number of valid entries at the front of `points`; the remaining
-/// entries are still initialized to zero when publishing so the whole payload is valid.
-#[repr(C)]
-#[derive(ZeroCopySend)]
-#[type_name("talos_msgs/PointCloud24k")]
-pub struct PointCloud24k {
+/// Fixed-capacity 2D detection array (track A, 7296 bytes).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Detection2DArray {
+    /// Talos message header.
     pub header: MsgHeader,
+    /// Number of valid entries at the front of [`Self::detections`].
     pub count: u32,
-    pub points: [PointXYZI; Self::MAX_POINTS],
+    /// Reserved for future fields.
+    pub reserved0: u32,
+    /// Fixed-size detection storage; only the first [`Self::count`] entries are valid.
+    pub detections: [Detection2D; MAX_DETECTIONS],
 }
 
-impl PointCloud24k {
-    pub const MAX_POINTS: usize = 24_000;
-    pub const POINT_BYTES: usize = 16;
-}
-
-impl fmt::Debug for PointCloud24k {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PointCloud24k")
-            .field("header", &self.header)
-            .field("count", &self.count)
-            .field("capacity", &Self::MAX_POINTS)
-            .finish()
+impl Detection2DArray {
+    /// Creates an empty detection array around an existing header.
+    pub const fn new(header: MsgHeader) -> Self {
+        Self {
+            header,
+            count: 0,
+            reserved0: 0,
+            detections: [Detection2D {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                score: 0.0,
+                class_id: 0,
+                track_id: 0,
+            }; MAX_DETECTIONS],
+        }
     }
 }
 
-/// Raw 2448x2048x3 camera frame (~15MB) from the Livox bag.
+impl TypeHash for Detection2DArray {
+    const TYPE_NAME: &'static str = "talos.msgs.Detection2DArray";
+    const TYPE_HASH: u64 = type_hash("talos.msgs.Detection2DArray");
+}
+impl FixedMsg for Detection2DArray {}
+
+/// Pixel format code stored in [`Image::pixel_format`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PixelFormat {
+    /// 8-bit luminance.
+    #[default]
+    Mono8 = 0,
+    /// 8-bit packed RGB.
+    Rgb8 = 1,
+    /// 8-bit packed BGR.
+    Bgr8 = 2,
+    /// 8-bit packed RGBA.
+    Rgba8 = 3,
+    /// Planar YUV 4:2:0.
+    Yuv420 = 4,
+    /// Semi-planar NV12.
+    Nv12 = 5,
+    /// Application-defined format.
+    Custom = 0xFFFF,
+}
+
+/// 64-byte image metadata block (track B).
 ///
-/// The image lives in shared memory. Never instantiate this type on the stack or pass it
-/// by value: use `Publisher::loan_uninit()` and write the fields/pixels in place.
-#[repr(C)]
-#[derive(ZeroCopySend)]
-#[type_name("talos_msgs/Image2448x2048")]
-pub struct Image2448x2048 {
-    pub header: MsgHeader,
+/// The actual pixel payload follows at the byte offset stored in the
+/// [`talos_abi::MetaHeader`] written by the runtime.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
-    /// [`Self::ENCODING_BGR8`] or [`Self::ENCODING_RGB8`].
-    pub encoding: u8,
-    pub data: [u8; Self::DATA_LEN],
+    /// Row stride in bytes (may be larger than `width * channels` for DMA/RGA alignment).
+    pub stride: u32,
+    /// Pixel format.
+    pub pixel_format: PixelFormat,
+    /// Image flags; reserved for future use.
+    pub flags: u16,
+    /// Stable hash of the camera/frame identifier.
+    pub frame_id_hash: u64,
+    /// Hardware buffer descriptor; zeroed for inline shared memory.
+    pub hw_desc: HwBufferDescriptor,
+    /// Reserved for future metadata fields.
+    pub reserved: [u8; 24],
 }
 
-impl Image2448x2048 {
-    pub const WIDTH: u32 = 2448;
-    pub const HEIGHT: u32 = 2048;
-    pub const CHANNELS: u32 = 3;
-    pub const DATA_LEN: usize =
-        Self::WIDTH as usize * Self::HEIGHT as usize * Self::CHANNELS as usize;
-    pub const ENCODING_BGR8: u8 = 0;
-    pub const ENCODING_RGB8: u8 = 1;
-}
-
-impl fmt::Debug for Image2448x2048 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let encoding = match self.encoding {
-            Self::ENCODING_BGR8 => "bgr8",
-            Self::ENCODING_RGB8 => "rgb8",
-            _ => "unknown",
-        };
-        f.debug_struct("Image2448x2048")
-            .field("header", &self.header)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("encoding", &encoding)
-            .field("data_len", &self.data.len())
-            .finish()
+impl Image {
+    /// Creates image metadata with explicit dimensions and stride.
+    pub const fn new(width: u32, height: u32, stride: u32, pixel_format: PixelFormat) -> Self {
+        Self {
+            width,
+            height,
+            stride,
+            pixel_format,
+            flags: 0,
+            frame_id_hash: 0,
+            hw_desc: HwBufferDescriptor {
+                pool_id: 0,
+                slot_index: 0,
+                dma_fd: -1,
+                flags: 0,
+            },
+            reserved: [0; 24],
+        }
     }
+}
+
+impl TypeHash for Image {
+    const TYPE_NAME: &'static str = "talos.msgs.Image";
+    const TYPE_HASH: u64 = type_hash("talos.msgs.Image");
+}
+impl DynamicMsg for Image {
+    const META_KIND: MetaKind = MetaKind::Image;
+}
+
+/// Point cloud point format stored in [`PointCloud::point_format`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointFormat {
+    /// `x, y, z` as three `f32` values.
+    #[default]
+    XyzF32 = 0,
+    /// `x, y, z, intensity` as four `f32` values.
+    XyzIntensityF32 = 1,
+    /// `x, y, z` `f32` plus an 8-bit packed RGB triplet.
+    XyzRgb = 2,
+    /// Application-defined point layout.
+    Custom = 0xFFFF,
+}
+
+/// 64-byte point cloud metadata block (track B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointCloud {
+    /// Number of valid points.
+    pub point_count: u32,
+    /// Number of bytes per point.
+    pub point_stride: u32,
+    /// Point layout.
+    pub point_format: PointFormat,
+    /// Point cloud flags; reserved for future use.
+    pub flags: u16,
+    /// Reserved for future metadata fields.
+    pub reserved0: u32,
+    /// Stable hash of the LiDAR/frame identifier.
+    pub frame_id_hash: u64,
+    /// Hardware buffer descriptor; zeroed for inline shared memory.
+    pub hw_desc: HwBufferDescriptor,
+    /// Reserved for future metadata fields.
+    pub reserved: [u8; 24],
+}
+
+impl PointCloud {
+    /// Creates point-cloud metadata with explicit point count and stride.
+    pub const fn new(point_count: u32, point_stride: u32, point_format: PointFormat) -> Self {
+        Self {
+            point_count,
+            point_stride,
+            point_format,
+            flags: 0,
+            reserved0: 0,
+            frame_id_hash: 0,
+            hw_desc: HwBufferDescriptor {
+                pool_id: 0,
+                slot_index: 0,
+                dma_fd: -1,
+                flags: 0,
+            },
+            reserved: [0; 24],
+        }
+    }
+}
+
+impl TypeHash for PointCloud {
+    const TYPE_NAME: &'static str = "talos.msgs.PointCloud";
+    const TYPE_HASH: u64 = type_hash("talos.msgs.PointCloud");
+}
+impl DynamicMsg for PointCloud {
+    const META_KIND: MetaKind = MetaKind::PointCloud;
+}
+
+/// Tensor element type stored in [`Tensor::element_type`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TensorElement {
+    /// 32-bit IEEE-754 float.
+    #[default]
+    F32 = 0,
+    /// 16-bit IEEE-754 float (bit pattern stored raw).
+    F16 = 1,
+    /// Unsigned 8-bit integer.
+    U8 = 2,
+    /// Signed 8-bit integer.
+    I8 = 3,
+    /// Signed 32-bit integer.
+    I32 = 4,
+    /// Unsigned 32-bit integer.
+    U32 = 5,
+    /// Application-defined element layout.
+    Custom = 0xFFFF,
+}
+
+/// 64-byte tensor metadata block (track B).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tensor {
+    /// Tensor dimensions; unused dimensions are zero.
+    pub dims: [u32; 4],
+    /// Element type.
+    pub element_type: TensorElement,
+    /// Tensor flags; reserved for future use.
+    pub flags: u16,
+    /// Reserved for future metadata fields.
+    pub reserved0: u32,
+    /// Stable hash of the tensor/frame identifier.
+    pub frame_id_hash: u64,
+    /// Hardware buffer descriptor; zeroed for inline shared memory.
+    pub hw_desc: HwBufferDescriptor,
+    /// Reserved for future metadata fields.
+    pub reserved: [u8; 16],
+}
+
+impl Tensor {
+    /// Creates tensor metadata with explicit dimensions and element type.
+    pub const fn new(dims: [u32; 4], element_type: TensorElement) -> Self {
+        Self {
+            dims,
+            element_type,
+            flags: 0,
+            reserved0: 0,
+            frame_id_hash: 0,
+            hw_desc: HwBufferDescriptor {
+                pool_id: 0,
+                slot_index: 0,
+                dma_fd: -1,
+                flags: 0,
+            },
+            reserved: [0; 16],
+        }
+    }
+}
+
+impl TypeHash for Tensor {
+    const TYPE_NAME: &'static str = "talos.msgs.Tensor";
+    const TYPE_HASH: u64 = type_hash("talos.msgs.Tensor");
+}
+impl DynamicMsg for Tensor {
+    const META_KIND: MetaKind = MetaKind::Tensor;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{align_of, offset_of, size_of};
-    use iceoryx2::prelude::IceoryxSend;
+    use talos_abi::{DYNAMIC_PAYLOAD_OFFSET, META_HEADER_SIZE};
 
-    // Mirrors the real `loan_uninit` bounds in iceoryx2 0.10.1 (port/publisher.rs):
-    // Payload: IceoryxSend + ZeroCopySend + Debug + Sized.
-    fn assert_loanable<T: IceoryxSend + ZeroCopySend + fmt::Debug + Sized>() {}
+    fn assert_fixed<T: FixedMsg>() {}
+    fn assert_dynamic<T: DynamicMsg>() {}
 
     #[test]
-    fn all_msgs_satisfy_zero_copy_loan_bounds() {
-        assert_loanable::<MsgHeader>();
-        assert_loanable::<ImuMsg>();
-        assert_loanable::<TwistCmd>();
-        assert_loanable::<Image640x480>();
-        assert_loanable::<PointXYZI>();
-        assert_loanable::<PointCloud24k>();
-        assert_loanable::<Image2448x2048>();
+    fn fixed_message_markers_and_layouts() {
+        assert_fixed::<Imu>();
+        assert_fixed::<Odometry>();
+        assert_fixed::<Detection2DArray>();
+
+        assert_eq!(size_of::<Imu>(), 128);
+        assert_eq!(align_of::<Imu>(), 64);
+        assert_eq!(offset_of!(Imu, header), 0);
+        assert_eq!(offset_of!(Imu, accel), 64);
+        assert_eq!(offset_of!(Imu, gyro), 76);
+
+        assert_eq!(size_of::<Odometry>(), 192);
+        assert_eq!(align_of::<Odometry>(), 64);
+        assert_eq!(offset_of!(Odometry, header), 0);
+        assert_eq!(offset_of!(Odometry, position), 64);
+        assert_eq!(offset_of!(Odometry, orientation), 88);
+        assert_eq!(offset_of!(Odometry, linear_velocity), 120);
+        assert_eq!(offset_of!(Odometry, angular_velocity), 144);
+
+        assert_eq!(size_of::<Detection2D>(), 28);
+        assert_eq!(align_of::<Detection2D>(), 4);
+        assert_eq!(size_of::<Detection2DArray>(), 7296);
+        assert_eq!(align_of::<Detection2DArray>(), 64);
+        assert_eq!(offset_of!(Detection2DArray, header), 0);
+        assert_eq!(offset_of!(Detection2DArray, count), 64);
+        assert_eq!(offset_of!(Detection2DArray, detections), 72);
     }
 
     #[test]
-    fn msg_header_has_c_layout_without_padding() {
-        assert_eq!(align_of::<MsgHeader>(), 8);
-        assert_eq!(size_of::<MsgHeader>(), 16);
-        assert_eq!(offset_of!(MsgHeader, seq), 0);
-        assert_eq!(offset_of!(MsgHeader, timestamp_ns), 8);
-    }
+    fn dynamic_metadata_blocks_are_64_bytes() {
+        assert_dynamic::<Image>();
+        assert_dynamic::<PointCloud>();
+        assert_dynamic::<Tensor>();
 
-    #[test]
-    fn imu_msg_has_c_layout_without_padding() {
-        assert_eq!(align_of::<ImuMsg>(), 8);
-        assert_eq!(size_of::<ImuMsg>(), 16 + 12 + 12);
-        assert_eq!(offset_of!(ImuMsg, header), 0);
-        assert_eq!(offset_of!(ImuMsg, accel), 16);
-        assert_eq!(offset_of!(ImuMsg, gyro), 28);
-    }
-
-    #[test]
-    fn twist_cmd_has_c_layout_with_trailing_padding() {
-        // 16 (header) + 3 * 4 (f32) = 28, rounded up to the u64 alignment of the header.
-        assert_eq!(align_of::<TwistCmd>(), 8);
-        assert_eq!(size_of::<TwistCmd>(), 32);
-        assert_eq!(offset_of!(TwistCmd, header), 0);
-        assert_eq!(offset_of!(TwistCmd, linear_x), 16);
-        assert_eq!(offset_of!(TwistCmd, linear_y), 20);
-        assert_eq!(offset_of!(TwistCmd, angular_z), 24);
-    }
-
-    #[test]
-    fn image_has_c_layout_and_expected_bandwidth() {
-        assert_eq!(Image640x480::DATA_LEN, 640 * 480 * 3);
-        assert_eq!(align_of::<Image640x480>(), 8);
-        // 16 (header) + 4 (width) + 4 (height) + 921_600 (pixels); already 8-byte aligned.
-        assert_eq!(size_of::<Image640x480>(), 921_624);
-        assert_eq!(offset_of!(Image640x480, header), 0);
-        assert_eq!(offset_of!(Image640x480, width), 16);
-        assert_eq!(offset_of!(Image640x480, height), 20);
-        assert_eq!(offset_of!(Image640x480, data), 24);
-    }
-
-    #[test]
-    fn point_xyzi_has_c_layout() {
-        assert_eq!(align_of::<PointXYZI>(), 4);
-        assert_eq!(size_of::<PointXYZI>(), 16);
-        assert_eq!(offset_of!(PointXYZI, x), 0);
-        assert_eq!(offset_of!(PointXYZI, y), 4);
-        assert_eq!(offset_of!(PointXYZI, z), 8);
-        assert_eq!(offset_of!(PointXYZI, intensity), 12);
-    }
-
-    #[test]
-    fn point_cloud_24k_has_c_layout() {
-        assert_eq!(align_of::<PointCloud24k>(), 8);
-        assert_eq!(size_of::<PointCloud24k>(), 384_024);
-        assert_eq!(offset_of!(PointCloud24k, header), 0);
-        assert_eq!(offset_of!(PointCloud24k, count), 16);
-        assert_eq!(offset_of!(PointCloud24k, points), 20);
-        assert_eq!(PointCloud24k::MAX_POINTS, 24_000);
-    }
-
-    #[test]
-    fn image_2448_has_c_layout_and_expected_bandwidth() {
-        assert_eq!(Image2448x2048::DATA_LEN, 2448 * 2048 * 3);
-        assert_eq!(align_of::<Image2448x2048>(), 8);
-        // 16 (header) + 4 + 4 + 1 (encoding) + 15_040_512 pixels, rounded to 8 bytes.
-        assert_eq!(size_of::<Image2448x2048>(), 15_040_544);
-        assert_eq!(offset_of!(Image2448x2048, header), 0);
-        assert_eq!(offset_of!(Image2448x2048, width), 16);
-        assert_eq!(offset_of!(Image2448x2048, height), 20);
-        assert_eq!(offset_of!(Image2448x2048, encoding), 24);
-        assert_eq!(offset_of!(Image2448x2048, data), 25);
-    }
-
-    #[test]
-    fn type_names_are_stable_cross_language_identifiers() {
-        // SAFETY: the derive-generated `type_name` only returns a `'static` string literal.
-        unsafe {
-            assert_eq!(MsgHeader::type_name(), "talos_msgs/MsgHeader");
-            assert_eq!(ImuMsg::type_name(), "talos_msgs/ImuMsg");
-            assert_eq!(TwistCmd::type_name(), "talos_msgs/TwistCmd");
-            assert_eq!(Image640x480::type_name(), "talos_msgs/Image640x480");
-            assert_eq!(PointXYZI::type_name(), "talos_msgs/PointXYZI");
-            assert_eq!(PointCloud24k::type_name(), "talos_msgs/PointCloud24k");
-            assert_eq!(Image2448x2048::type_name(), "talos_msgs/Image2448x2048");
+        for (size, align) in [
+            (size_of::<Image>(), align_of::<Image>()),
+            (size_of::<PointCloud>(), align_of::<PointCloud>()),
+            (size_of::<Tensor>(), align_of::<Tensor>()),
+        ] {
+            assert_eq!(size, 64);
+            assert_eq!(align, 64);
         }
+
+        assert_eq!(offset_of!(Image, width), 0);
+        assert_eq!(offset_of!(Image, stride), 8);
+        assert_eq!(offset_of!(Image, frame_id_hash), 16);
+        assert_eq!(offset_of!(Image, hw_desc), 24);
+
+        assert_eq!(offset_of!(PointCloud, point_count), 0);
+        assert_eq!(offset_of!(PointCloud, point_stride), 4);
+        assert_eq!(offset_of!(PointCloud, point_format), 8);
+        assert_eq!(offset_of!(PointCloud, frame_id_hash), 16);
+
+        assert_eq!(offset_of!(Tensor, dims), 0);
+        assert_eq!(offset_of!(Tensor, element_type), 16);
+        assert_eq!(offset_of!(Tensor, frame_id_hash), 24);
+        assert_eq!(offset_of!(Tensor, hw_desc), 32);
+    }
+
+    #[test]
+    fn dynamic_layout_offsets_are_consistent_with_abi() {
+        assert_eq!(META_HEADER_SIZE, 64);
+        assert_eq!(DYNAMIC_PAYLOAD_OFFSET, 128);
+        assert_eq!(Image::META_KIND, MetaKind::Image);
+        assert_eq!(PointCloud::META_KIND, MetaKind::PointCloud);
+        assert_eq!(Tensor::META_KIND, MetaKind::Tensor);
+    }
+
+    #[test]
+    fn type_hashes_are_stable_and_distinct() {
+        let hashes = [
+            Imu::TYPE_HASH,
+            Odometry::TYPE_HASH,
+            Detection2DArray::TYPE_HASH,
+            Image::TYPE_HASH,
+            PointCloud::TYPE_HASH,
+            Tensor::TYPE_HASH,
+        ];
+        for (index, hash) in hashes.iter().enumerate() {
+            assert_ne!(*hash, 0);
+            for other in &hashes[index + 1..] {
+                assert_ne!(hash, other);
+            }
+        }
+        assert_eq!(Imu::TYPE_HASH, type_hash("talos.msgs.Imu"));
+        assert_eq!(
+            Detection2DArray::TYPE_HASH,
+            type_hash("talos.msgs.Detection2DArray")
+        );
+    }
+
+    #[test]
+    fn constructors_set_expected_metadata() {
+        let image = Image::new(1920, 1080, 1920 * 3, PixelFormat::Bgr8);
+        assert_eq!(image.width, 1920);
+        assert_eq!(image.height, 1080);
+        assert_eq!(image.stride, 1920 * 3);
+        assert_eq!(image.pixel_format, PixelFormat::Bgr8);
+        assert_eq!(image.hw_desc.dma_fd, -1);
+
+        let cloud = PointCloud::new(24_000, 16, PointFormat::XyzIntensityF32);
+        assert_eq!(cloud.point_count, 24_000);
+        assert_eq!(cloud.point_stride, 16);
+
+        let tensor = Tensor::new([1, 3, 640, 640], TensorElement::F32);
+        assert_eq!(tensor.dims, [1, 3, 640, 640]);
+        assert_eq!(tensor.element_type, TensorElement::F32);
     }
 }

@@ -1,7 +1,0 @@
-data/
-target/
-.git/
-*.rrd
-*.rbl
-*.mcap
-talos_viz_fallback.rrd
