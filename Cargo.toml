@@ -5,6 +5,8 @@ members = [
     "crates/talos-msgs",
     "crates/talos-core",
     "crates/talos-cli",
+    "crates/talos-ffi",
+    "crates/talos-bridge",
     "examples/rust-minimal",
 ]
 

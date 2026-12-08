@@ -1,0 +1,21 @@
+[package]
+name = "talos-ffi"
+description = "Talos L3 C99 ABI: opaque zero-copy handles over the type-agnostic byte transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "talos_ffi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+talos-abi.workspace = true
+talos-core.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cbindgen.workspace = true

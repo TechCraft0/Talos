@@ -1,0 +1,28 @@
+[package]
+name = "talos-bridge"
+description = "Talos L4 bypass bridge: whitelisted topic sampling, JPEG encoding and Foxglove WebSocket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "talos_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "talos-bridge"
+path = "src/main.rs"
+
+[dependencies]
+talos-abi.workspace = true
+talos-core.workspace = true
+talos-msgs.workspace = true
+anyhow.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = "0.21"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde_json = "1"
+base64 = "0.22"
+jpeg-encoder = "0.6"

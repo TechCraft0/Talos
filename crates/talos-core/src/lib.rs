@@ -13,6 +13,7 @@ pub mod context;
 pub mod control;
 pub mod error;
 pub mod executor;
+pub mod raw;
 pub mod transport;
 pub mod wiring;
 

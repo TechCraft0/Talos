@@ -5,7 +5,7 @@ ARM64 edge boards (RK3588, Jetson Orin Nano). It targets the single-board, multi
 communication and control plane that is usually hidden under ROS 2 + DDS, while keeping the
 framework itself small enough to reason about and audit.
 
-> **Status: v0.1 architecture rewrite, Phase 3 (L2) functionally complete.**
+> **Status: v0.1 architecture rewrite, Phase 4 (L3/L4) functionally complete.**
 > The zero-allocation gate is accounted for Talos-side code; iceoryx2 0.10.1's per-loan
 > chunk handle allocation is documented below. `Bypass` uses the accepted
 > "receive → loan → single memcpy → send" pass-through for v0.1.
@@ -15,21 +15,29 @@ framework itself small enough to reason about and audit.
 The full architecture, red lines, acceptance thresholds and roadmap are in
 [docs/ARCHITECTURE_V0_1.md](docs/ARCHITECTURE_V0_1.md).
 
-## Phase 1–3 deliverables
+## Phase 1–4 deliverables
 
 | Crate | Responsibility | Runtime dependencies |
 | :--- | :--- | :--- |
 | `talos-abi` | 64-byte `MsgHeader`, error codes, node states, control commands, hardware buffer descriptors | **none** |
 | `talos-msgs` | Standard fixed and dynamic message contracts (`Imu`, `Odometry`, `Detection2DArray`, `Image`, `PointCloud`, `Tensor`) | `talos-abi` only |
-| `talos-core` | iceoryx2 transport, WaitSet executor, four-state lifecycle, wiring, control plane and telemetry | `talos-abi`, `iceoryx2`, `libc`, `thiserror` |
+| `talos-core` | iceoryx2 transport, WaitSet executor, four-state lifecycle, wiring, control plane, telemetry and type-agnostic byte transport | `talos-abi`, `iceoryx2`, `libc`, `thiserror` |
 | `talos-cli` | Single `talos` binary: supervisor + type-agnostic diagnostics + MCAP record/play | `talos-abi`, `talos-core`, `iceoryx2`, `clap`, `serde`/`toml`, `mcap`, `libc` |
+| `talos-ffi` | Pure C99 ABI (`libtalos_ffi.so`/`.a` + `talos.h`), header-only C++20 `talos.hpp`, Python `ctypes`/`memoryview` binding | `talos-abi`, `talos-core`, `libc`, `thiserror` |
+| `talos-bridge` | Isolated bypass process: whitelisted sampling, CPU JPEG scaling, Foxglove WebSocket | `talos-abi`, `talos-core`, `talos-msgs`, `tokio`, `tokio-tungstenite`, `serde_json`, `base64`, `jpeg-encoder` |
 | `talos-example-minimal` | 40-line Rust node template | `talos-core`, `talos-msgs` |
 
-Both crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
+Only `talos-bridge` links `tokio`, a network stack and an image codec; it runs as a separate
+process and adds zero cost when it is not started.
+
+Both L0 crates are `no_std` compatible (the unit-test harness uses std). `cbindgen` is a
 build-dependency only; it generates:
 
 - `crates/talos-abi/include/talos_abi.h`
 - `crates/talos-msgs/include/talos_msgs.h`
+- `crates/talos-ffi/include/talos.h`
+
+`crates/talos-ffi/include/talos.hpp` is the hand-written, header-only C++20 RAII wrapper.
 
 ### Memory contract
 
@@ -63,12 +71,14 @@ cargo test --workspace
 ./scripts/check_headers.sh
 ```
 
-`check_headers.sh` builds the C headers and compiles
-[`crates/talos-msgs/tests/c_header_layout.c`](crates/talos-msgs/tests/c_header_layout.c)
-with `-Wall -Wextra -Werror` as both C11 and C++20.
+`check_headers.sh` builds the C headers and compiles the L0 layout assertions plus
+[`crates/talos-ffi/tests/c_header_layout.c`](crates/talos-ffi/tests/c_header_layout.c) and
+[`crates/talos-ffi/tests/cpp_header_layout.cpp`](crates/talos-ffi/tests/cpp_header_layout.cpp)
+with `-Wall -Wextra -Werror` as both C11 and C++20. It covers `talos_abi.h`, `talos_msgs.h`,
+`talos.h` and `talos.hpp`.
 
-Expected test count after Phase 3: **21 tests** (8 ABI + 5 message-layout + 5 core/runtime
-+ 3 CLI gate tests).
+Expected test count after Phase 4: **23 tests** (8 ABI + 5 message-layout + 5 core/runtime
++ 3 CLI gate tests + 1 cross-language FFI + 1 bridge isolation).
 
 ## Talos CLI (L2)
 
@@ -128,6 +138,52 @@ before start and after exit, and restarts failed nodes with capped exponential b
 MCAP container; `talos play` rebuilds the service type from channel metadata and replays
 samples at their original timestamp cadence.
 
+## C / C++ / Python FFI (L3)
+
+`cargo build -p talos-ffi` produces `libtalos_ffi.so`, `libtalos_ffi.a` and `talos.h`.
+Opaque handles (`TalosNode`, `TalosPub`, `TalosSub`, `TalosSample`) plus plain `int32_t`
+status codes cross the boundary; no Rust-only type is exposed and payloads are never copied:
+
+- `talos_pub_loan_bytes` → writable shared-memory pointer (header stamped at 0, 64-byte
+  metadata at 64, payload at 128) and `talos_pub_commit`.
+- `talos_sub_take` → read-only `TalosMsgHeader` + payload pointers, then
+  `talos_sample_release`.
+- `talos_node_state`, `talos_node_set_param_*`, `talos_node_get_param_*`,
+  `talos_node_resolve_topic`.
+
+Each node starts a background thread that serves `/_talos/ctl/<node>` and the 1 Hz telemetry
+heartbeat, so external nodes inherit remapping, parameters and the control plane.
+
+```bash
+cargo build -p talos-ffi
+c++ -std=c++20 -I crates/talos-ffi/include -I crates/talos-msgs/include \
+    -I crates/talos-abi/include crates/talos-ffi/examples/cpp_pubsub.cpp \
+    -L target/debug -ltalos_ffi -lpthread -ldl -lm -o /tmp/cpp_pubsub
+LD_LIBRARY_PATH=target/debug /tmp/cpp_pubsub pub
+PYTHONPATH=crates/talos-ffi/python TALOS_FFI_LIB=$PWD/target/debug/libtalos_ffi.so \
+    python3 crates/talos-ffi/examples/python_pubsub.py sub
+```
+
+The `cross_language` integration test compiles the C++ example and runs both directions
+(C++ → Python and Python → C++), validating a 1920×1080 BGR image (6,220,800 payload bytes)
+without any transport copy.
+
+## Bypass bridge (L4)
+
+```bash
+cargo run -p talos-bridge -- --topics /cam_front/image,/det_out --fps 5
+# open ws://127.0.0.1:8765 in Foxglove Studio
+```
+
+The bridge is a separate process and the only crate that links `tokio`, a network stack and
+an image codec. It attaches with `Qos::Sensor` (latest sample wins) and decimates to the
+requested fps. `FrameEncoder` hides the codec; v0.1 ships a CPU nearest-neighbour downscale
+plus JPEG and reserves the Rockchip MPP / Jetson NVJPEG slot. `MsgHeader::type_hash` selects
+the Foxglove schema: `CompressedImage` (images/JPEG and pre-compressed payloads),
+`PointCloud`, `PoseInFrame` (odometry) and `ImageAnnotations` (detections). All clients share
+a bounded broadcast ring: a stalled or disconnected PC lags and drops frames instead of
+backpressuring publishers.
+
 ### Phase 2 known limitation
 
 iceoryx2 0.10.1 allocates one `Rc` chunk handle in `SampleMutUninit::new` for every
@@ -151,9 +207,10 @@ while data is pending. v0.1 deliberately does not fork iceoryx2 for this upstrea
 - **Phase 1 (done)** — L0 `talos-abi` + `talos-msgs`, C headers and layout gates.
 - **Phase 2 (done)** — L1 `talos-core`: WaitSet executor, QoS, four-state
   machine, remapping, control plane and allocation accounting tests.
-- **Phase 3 (functional complete)** — L2 `talos-cli`: supervisor, process-group cascade,
+- **Phase 3 (done)** — L2 `talos-cli`: supervisor, process-group cascade,
   `/dev/shm` reclamation, type-agnostic diagnostics and MCAP record/play.
-- **Phase 4** — L3/L4 `talos-ffi` + `talos-bridge`.
+- **Phase 4 (done)** — L3 `talos-ffi` (C99 ABI, C++20 `talos.hpp`, Python zero-copy binding)
+  and L4 `talos-bridge` (whitelisted sampling, CPU JPEG, Foxglove WebSocket).
 - **Phase 5** — `talos-bench` and ARM64 acceptance reports.
 
 ## License
