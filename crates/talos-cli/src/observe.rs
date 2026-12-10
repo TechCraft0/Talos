@@ -325,6 +325,9 @@ fn open_raw_service(
     let user_header = details.user_header_override()?;
     let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_1);
 
+    // SAFETY: `details` was read from the registry of this exact topic, so the payload and
+    // user-header layouts plus the alignment match the publisher; skipping the type
+    // definition verification is the documented iceoryx2 escape hatch used by Talos.
     let builder = unsafe {
         node.service_builder(name)
             .publish_subscribe::<[CustomPayloadMarker]>()
@@ -361,6 +364,8 @@ impl RawSubscriber {
         let name = ServiceName::new(topic).map_err(|_| anyhow!("invalid topic {topic:?}"))?;
         let payload = details.payload_override()?;
         let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_1);
+        // SAFETY: `details` comes from the registry of this exact topic, so the rebuilt
+        // payload layout and alignment match the publisher; verification is skipped on purpose.
         let service = unsafe {
             node.service_builder(&name)
                 .publish_subscribe::<[CustomPayloadMarker]>()
@@ -428,6 +433,8 @@ impl RawPublisher {
             _ => AttributeVerifier::new(),
         };
 
+        // SAFETY: `details` comes from the registry of this exact topic, so the rebuilt
+        // payload and user-header layouts match the publisher; verification is skipped on purpose.
         let service = unsafe {
             node.service_builder(&name)
                 .publish_subscribe::<[CustomPayloadMarker]>()
@@ -476,6 +483,9 @@ impl RawPublisher {
             }
         };
 
+        // SAFETY: `slice_len` is derived from the replay payload byte length and the message
+        // element size, and the topic was opened with the registry payload details, so the
+        // loaned slice length matches the registered payload type.
         let sample = unsafe { self.inner.loan_custom_payload(slice_len) }
             .map_err(|error| anyhow!("loan failed: {error:?}"))?;
         let payload_len = sample.payload().len();

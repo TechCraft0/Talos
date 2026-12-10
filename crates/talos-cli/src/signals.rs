@@ -12,6 +12,8 @@ extern "C" fn handler(_signal: libc::c_int) {
 
 /// Installs the handlers once. Safe to call multiple times.
 pub fn install() -> Result<()> {
+    // SAFETY: `sigaction` is a plain C struct whose all-zero bit pattern is valid; every field
+    // is explicitly initialized before the struct is passed to `sigaction` below.
     let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
     action.sa_sigaction = handler as *const () as usize;
     action.sa_flags = libc::SA_RESTART;

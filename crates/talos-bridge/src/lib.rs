@@ -6,6 +6,9 @@
 //! Because sensor topics keep only the latest sample, a stalled PC client can never apply
 //! backpressure to the publishers.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod encoder;
 pub mod foxglove;
 

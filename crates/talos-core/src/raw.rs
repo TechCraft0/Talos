@@ -214,6 +214,9 @@ impl ByteSubscriber {
         let name = ServiceName::new(topic).map_err(|_| Error::InvalidName(topic.to_owned()))?;
         let (payload, _) = details.rebuild()?;
         let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_1);
+        // SAFETY: `details` was read from the registry of this exact topic, so the rebuilt
+        // payload type and alignment match the publisher; skipping the type-definition
+        // verification is the documented iceoryx2 escape hatch for type-agnostic transports.
         let service = unsafe {
             node.service_builder(&name)
                 .publish_subscribe::<[CustomPayloadMarker]>()
@@ -359,6 +362,9 @@ impl BytePublisher {
         let name = ServiceName::new(topic).map_err(|_| Error::InvalidName(topic.to_owned()))?;
         let (payload, user_header) = details.rebuild()?;
         let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_64);
+        // SAFETY: `details` was read from the registry of this exact topic, so the rebuilt
+        // payload/user-header types and alignment match the publisher; skipping the
+        // type-definition verification is the documented iceoryx2 escape hatch.
         let service = unsafe {
             node.service_builder(&name)
                 .publish_subscribe::<[CustomPayloadMarker]>()

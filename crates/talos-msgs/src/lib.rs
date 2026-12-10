@@ -15,6 +15,7 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 use core::mem::{align_of, offset_of, size_of};
 use talos_abi::{

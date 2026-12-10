@@ -8,6 +8,8 @@
 //! It must never depend on `talos-msgs`, `tokio`, network stacks or TOML/serde.
 
 #![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod context;
 pub mod control;

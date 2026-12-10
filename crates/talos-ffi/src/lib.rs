@@ -14,6 +14,9 @@
 //! It must never depend on `talos-msgs` or `tokio`.
 
 #![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 use core::ffi::c_char;
 use std::ffi::CStr;
@@ -151,9 +154,11 @@ unsafe fn c_str<'a>(pointer: *const c_char) -> Result<&'a str, i32> {
     if pointer.is_null() {
         return Err(TALOS_INVALID_ARGUMENT);
     }
-    CStr::from_ptr(pointer)
-        .to_str()
-        .map_err(|_| TALOS_INVALID_ARGUMENT)
+    // SAFETY: `pointer` was checked non-null above, and this function's caller contract
+    // requires it to point at a NUL-terminated string, so `CStr::from_ptr` scans only up to
+    // that terminator within the caller's live buffer.
+    let value = unsafe { CStr::from_ptr(pointer) };
+    value.to_str().map_err(|_| TALOS_INVALID_ARGUMENT)
 }
 
 fn worker_main(
@@ -231,7 +236,8 @@ fn worker_main(
 /// `name` must be a valid NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn talos_node_create(name: *const c_char) -> *mut Node {
-    let Ok(name) = c_str(name) else {
+    // SAFETY: this function's contract requires `name` to point at a NUL-terminated string.
+    let Ok(name) = (unsafe { c_str(name) }) else {
         return core::ptr::null_mut();
     };
     match Node::create(name) {
@@ -301,7 +307,10 @@ pub unsafe extern "C" fn talos_node_destroy(node: *mut Node) {
     if node.is_null() {
         return;
     }
-    let mut node = Box::from_raw(node);
+    // SAFETY: `node` was checked non-null and this function's contract requires it to be a
+    // pointer produced by `Box::into_raw` in `talos_node_create` that is not used again, so
+    // this `Box::from_raw` is the unique reclaim of that allocation.
+    let mut node = unsafe { Box::from_raw(node) };
     node.inner.stop.store(true, Ordering::Relaxed);
     if let Some(worker) = node.inner.worker.take() {
         let _ = worker.join();
@@ -318,7 +327,10 @@ pub unsafe extern "C" fn talos_node_state(node: *const Node) -> i32 {
     if node.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
-    let node = &*node;
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
+    let node = unsafe { &*node };
     node.inner.state.load(Ordering::Relaxed) as i32
 }
 
@@ -340,26 +352,40 @@ pub unsafe extern "C" fn talos_node_resolve_topic(
     if node.is_null() || buffer.is_null() || capacity == 0 {
         return TALOS_INVALID_ARGUMENT;
     }
-    let logical = match c_str(logical) {
+    // SAFETY: this function's contract requires `logical` to point at a NUL-terminated string.
+    let logical = match unsafe { c_str(logical) } {
         Ok(value) => value,
         Err(code) => return code,
     };
-    let node = &*node;
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
+    let node = unsafe { &*node };
     let resolved = node.inner.remap.resolve(logical);
     let needed = resolved.len() + 1;
     if capacity < needed {
         return TALOS_INVALID_ARGUMENT;
     }
-    core::ptr::copy_nonoverlapping(resolved.as_ptr().cast::<c_char>(), buffer, resolved.len());
-    *buffer.add(resolved.len()) = 0;
+    // SAFETY: the earlier `capacity < needed` check (with `needed == resolved.len() + 1`)
+    // guarantees `buffer` is writable for at least `resolved.len() + 1` bytes per this
+    // function's contract, so both the copy and the trailing NUL write stay in bounds; the
+    // source slice is valid and cannot overlap `buffer`, which is distinct caller storage.
+    unsafe {
+        core::ptr::copy_nonoverlapping(resolved.as_ptr().cast::<c_char>(), buffer, resolved.len());
+        *buffer.add(resolved.len()) = 0;
+    }
     TALOS_OK
 }
 
 fn store_param(node: *const Node, key: *const c_char, value: ParamValue) -> i32 {
+    // SAFETY: `key` is a NUL-terminated string per the calling export's contract.
     let key = match unsafe { c_str(key) } {
         Ok(value) => value,
         Err(code) => return code,
     };
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
     let node = unsafe { &*node };
     let mut table = match node.inner.params.lock() {
         Ok(table) => table,
@@ -417,11 +443,15 @@ pub unsafe extern "C" fn talos_node_get_param_i64(
     if node.is_null() || out.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
-    let key = match c_str(key) {
+    // SAFETY: `key` is a NUL-terminated string per the calling export's contract.
+    let key = match unsafe { c_str(key) } {
         Ok(value) => value,
         Err(code) => return code,
     };
-    let node = &*node;
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
+    let node = unsafe { &*node };
     let table = match node.inner.params.lock() {
         Ok(table) => table,
         Err(poisoned) => poisoned.into_inner(),
@@ -431,7 +461,9 @@ pub unsafe extern "C" fn talos_node_get_param_i64(
         .and_then(|value| value.as_i64())
     {
         Some(value) => {
-            *out = value;
+            // SAFETY: `out` was checked non-null and is writable for one value per this
+            // function's contract.
+            unsafe { *out = value };
             TALOS_OK
         }
         None => TALOS_NOT_FOUND,
@@ -452,11 +484,15 @@ pub unsafe extern "C" fn talos_node_get_param_f64(
     if node.is_null() || out.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
-    let key = match c_str(key) {
+    // SAFETY: `key` is a NUL-terminated string per the calling export's contract.
+    let key = match unsafe { c_str(key) } {
         Ok(value) => value,
         Err(code) => return code,
     };
-    let node = &*node;
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
+    let node = unsafe { &*node };
     let table = match node.inner.params.lock() {
         Ok(table) => table,
         Err(poisoned) => poisoned.into_inner(),
@@ -466,7 +502,9 @@ pub unsafe extern "C" fn talos_node_get_param_f64(
         .and_then(|value| value.as_f64())
     {
         Some(value) => {
-            *out = value;
+            // SAFETY: `out` was checked non-null and is writable for one value per this
+            // function's contract.
+            unsafe { *out = value };
             TALOS_OK
         }
         None => TALOS_NOT_FOUND,
@@ -491,8 +529,13 @@ pub unsafe extern "C" fn talos_pub_create(
     if node.is_null() {
         return core::ptr::null_mut();
     }
-    let node = &*node;
-    let (Ok(topic), Ok(type_name)) = (c_str(topic), c_str(type_name)) else {
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
+    let node = unsafe { &*node };
+    // SAFETY: this function's contract requires both `topic` and `type_name` to point at
+    // NUL-terminated strings.
+    let (Ok(topic), Ok(type_name)) = (unsafe { c_str(topic) }, unsafe { c_str(type_name) }) else {
         return core::ptr::null_mut();
     };
     let resolved = node.inner.remap.resolve(topic);
@@ -523,7 +566,10 @@ pub unsafe extern "C" fn talos_pub_create(
 #[no_mangle]
 pub unsafe extern "C" fn talos_pub_destroy(publisher: *mut Pub) {
     if !publisher.is_null() {
-        drop(Box::from_raw(publisher));
+        // SAFETY: `publisher` was checked non-null and this function's contract requires it to be
+        // a pointer produced by `Box::into_raw` in `talos_pub_create` that is not used again, so
+        // this `Box::from_raw` is the unique reclaim of that allocation.
+        unsafe { drop(Box::from_raw(publisher)) };
     }
 }
 
@@ -544,20 +590,27 @@ pub unsafe extern "C" fn talos_pub_loan_bytes(
     if publisher.is_null() || out_sample.is_null() || out_bytes.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
-    let publisher = &*publisher;
+    // SAFETY: `publisher` was checked non-null and by contract points to a live `Pub` handle
+    // that outlives this call, so the reference is valid for the duration of the borrow.
+    let publisher = unsafe { &*publisher };
     let loan = match publisher.inner.publisher.loan(payload_len as usize) {
         Ok(loan) => loan,
         Err(error) => return map_error(&error),
     };
     // SAFETY: `ByteLoan` carries only a phantom borrow; the C caller keeps the publisher
     // alive for the whole loan lifetime by contract.
-    let loan: ByteLoan<'static> = core::mem::transmute(loan);
+    let loan: ByteLoan<'static> = unsafe { core::mem::transmute(loan) };
     let mut sample = Box::new(Sample {
         inner: Box::new(SampleInner::Loan(loan)),
     });
     let bytes = sample.inner.payload_base();
-    *out_sample = Box::into_raw(sample);
-    *out_bytes = bytes;
+    // SAFETY: `out_sample` and `out_bytes` were checked non-null and are writable for one
+    // pointer each per this function's contract; `sample` was just allocated and `bytes`
+    // points into its payload, so both stores are in bounds.
+    unsafe {
+        *out_sample = Box::into_raw(sample);
+        *out_bytes = bytes;
+    }
     TALOS_OK
 }
 
@@ -572,7 +625,10 @@ pub unsafe extern "C" fn talos_sample_meta(sample: *mut Sample) -> *mut u8 {
     if sample.is_null() {
         return core::ptr::null_mut();
     }
-    match &mut (&mut *sample).inner.as_mut() {
+    // SAFETY: `sample` was checked non-null and by contract is a live loan handle returned by
+    // `talos_pub_loan_bytes`; it is borrowed mutably only for the duration of this call.
+    let sample = unsafe { &mut *sample };
+    match sample.inner.as_mut() {
         SampleInner::Loan(loan) => loan.meta_mut().as_mut_ptr(),
         SampleInner::Received(_) => core::ptr::null_mut(),
     }
@@ -588,7 +644,9 @@ pub unsafe extern "C" fn talos_sample_header(sample: *const Sample) -> *const Ms
     if sample.is_null() {
         return core::ptr::null();
     }
-    let sample = &*sample;
+    // SAFETY: `sample` was checked non-null and by contract is a live handle; the returned
+    // header pointer borrows storage owned by the sample, which outlives the call.
+    let sample = unsafe { &*sample };
     sample.inner.bytes().as_ptr().cast::<MsgHeader>()
 }
 
@@ -603,7 +661,9 @@ pub unsafe extern "C" fn talos_sample_payload(sample: *mut Sample) -> *mut u8 {
     if sample.is_null() {
         return core::ptr::null_mut();
     }
-    (&mut *sample).inner.payload_base()
+    // SAFETY: `sample` was checked non-null and by contract is a live handle; the payload
+    // pointer it returns is valid for the sample's lifetime.
+    unsafe { (&mut *sample).inner.payload_base() }
 }
 
 /// Returns the payload length in bytes of a sample.
@@ -616,7 +676,9 @@ pub unsafe extern "C" fn talos_sample_payload_len(sample: *const Sample) -> u32 
     if sample.is_null() {
         return 0;
     }
-    (&*sample).inner.payload_len() as u32
+    // SAFETY: `sample` was checked non-null and by contract is a live handle, so reading its
+    // payload length through the shared reference is valid.
+    (unsafe { (&*sample).inner.payload_len() }) as u32
 }
 
 /// Publishes a loaned sample. When the node is `Paused` the loan is discarded without
@@ -630,8 +692,13 @@ pub unsafe extern "C" fn talos_pub_commit(publisher: *mut Pub, sample: *mut Samp
     if publisher.is_null() || sample.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
-    let publisher = &*publisher;
-    let sample = Box::from_raw(sample);
+    // SAFETY: `publisher` was checked non-null and by contract points to a live `Pub` handle
+    // that outlives this call, so the reference is valid for the duration of the borrow.
+    let publisher = unsafe { &*publisher };
+    // SAFETY: `sample` was checked non-null and by contract was produced by `Box::into_raw`
+    // (in `talos_pub_loan_bytes` or `talos_sub_take`); this function consumes the handle, so
+    // this `Box::from_raw` is the unique reclaim of that allocation.
+    let sample = unsafe { Box::from_raw(sample) };
     let Sample { inner } = *sample;
     match *inner {
         SampleInner::Loan(loan) => {
@@ -659,7 +726,10 @@ pub unsafe extern "C" fn talos_sample_release(sample: *mut Sample) -> i32 {
     if sample.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
-    drop(Box::from_raw(sample));
+    // SAFETY: `sample` was checked non-null and by contract is a handle produced by
+    // `Box::into_raw` that is not used again, so this `Box::from_raw` is the unique reclaim
+    // of that allocation.
+    unsafe { drop(Box::from_raw(sample)) };
     TALOS_OK
 }
 
@@ -673,8 +743,12 @@ pub unsafe extern "C" fn talos_sub_create(node: *mut Node, topic: *const c_char)
     if node.is_null() {
         return core::ptr::null_mut();
     }
-    let node = &*node;
-    let Ok(topic) = c_str(topic) else {
+    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
+    // contract points to a live `Node` handle that outlives this call, so the reference is
+    // valid for the duration of the borrow.
+    let node = unsafe { &*node };
+    // SAFETY: this function's contract requires `topic` to point at a NUL-terminated string.
+    let Ok(topic) = (unsafe { c_str(topic) }) else {
         return core::ptr::null_mut();
     };
     let resolved = node.inner.remap.resolve(topic);
@@ -694,7 +768,10 @@ pub unsafe extern "C" fn talos_sub_create(node: *mut Node, topic: *const c_char)
 #[no_mangle]
 pub unsafe extern "C" fn talos_sub_destroy(subscription: *mut Sub) {
     if !subscription.is_null() {
-        drop(Box::from_raw(subscription));
+        // SAFETY: `subscription` was checked non-null and by contract is a pointer produced by
+        // `Box::into_raw` in `talos_sub_create` that is not used again, so this `Box::from_raw`
+        // is the unique reclaim of that allocation.
+        unsafe { drop(Box::from_raw(subscription)) };
     }
 }
 
@@ -723,7 +800,9 @@ pub unsafe extern "C" fn talos_sub_take(
     {
         return TALOS_INVALID_ARGUMENT;
     }
-    let subscription = &*subscription;
+    // SAFETY: `subscription` was checked non-null and by contract points to a live `Sub`
+    // handle that outlives this call.
+    let subscription = unsafe { &*subscription };
     let raw = match subscription.inner.subscriber.take(timeout_ms) {
         Ok(Some(raw)) => raw,
         Ok(None) => return TALOS_TIMEOUT,
@@ -735,10 +814,15 @@ pub unsafe extern "C" fn talos_sub_take(
     let sample = Box::new(Sample {
         inner: Box::new(SampleInner::Received(raw)),
     });
-    *out_sample = Box::into_raw(sample);
-    *out_header = header;
-    *out_payload = payload;
-    *out_payload_len = payload_len;
+    // SAFETY: every out-pointer was checked non-null and is writable per this function's
+    // contract; `header` and `payload` borrow the chunk owned by `sample`, which is moved
+    // here and outlives the returned pointers until the sample is released.
+    unsafe {
+        *out_sample = Box::into_raw(sample);
+        *out_header = header;
+        *out_payload = payload;
+        *out_payload_len = payload_len;
+    }
     TALOS_OK
 }
 

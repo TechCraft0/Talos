@@ -170,6 +170,9 @@ where
                 }
                 NodeState::Bypass => {
                     if let Some(target) = self.bypass {
+                        // SAFETY: `sample.0` is a live `T` borrowed in place from shared memory
+                        // for the duration of this callback; the cast only reinterprets its bytes
+                        // and the length is exactly `size_of::<T>()`, so no OOB access is possible.
                         let raw = unsafe {
                             slice::from_raw_parts(
                                 (&sample.0) as *const T as *const u8,
