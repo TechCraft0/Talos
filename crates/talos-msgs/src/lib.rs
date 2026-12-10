@@ -14,6 +14,7 @@
 
 #![cfg_attr(not(test), no_std)]
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 use core::mem::{align_of, offset_of, size_of};
 use talos_abi::{

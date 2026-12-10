@@ -5,6 +5,9 @@
 //! the bytes of `T`, whose first field is `MsgHeader`. Track B uses `loan_slice_uninit()` on
 //! `[u8]` and writes `MsgHeader | 64-byte metadata | payload` with the service configured for
 //! 64-byte payload alignment.
+//!
+//! **HOT PATH** — this module runs on every loan/publish. No heap allocation, no I/O and no
+//! logging here; `tests/zero_alloc.rs` is the enforcement gate.
 
 use core::fmt;
 use core::mem::size_of;

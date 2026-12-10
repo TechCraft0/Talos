@@ -1,4 +1,7 @@
 //! Single-threaded executor: `WaitSet` loop, four-state lifecycle and typed port registry.
+//!
+//! **HOT PATH** — the tick loop runs every frame. Keep it allocation-free
+//! (`tests/zero_alloc.rs`); diagnostics belong to `talos-cli`.
 
 use core::any::Any;
 use core::fmt;

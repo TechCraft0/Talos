@@ -1,0 +1,14 @@
+# 热路径禁令：只作用于 talos-core（clippy 从 crate 根向上找最近的一份配置）。
+# 报错文本本身就是修复指引，不再依赖 AGENTS.md 里的大段说明。
+
+disallowed-macros = [
+    { path = "std::println", reason = "talos-core 禁止打印，诊断信息请走 talos-cli" },
+    { path = "std::eprintln", reason = "talos-core 禁止打印，诊断信息请走 talos-cli" },
+    { path = "std::dbg", reason = "禁止调试残留，改用 zero_alloc / smoke 测试" },
+    { path = "std::todo", reason = "热路径不允许未实现占位，先补齐实现再提交" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "热路径统一走 WaitSet 单线程执行器，不另起线程" },
+    { path = "std::process::Command::new", reason = "talos-core 不启动外部进程" },
+]

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use talos_abi::MsgHeader;
 use talos_core::executor::{NodeContext, PublisherId};
 use talos_core::{Executor, Node, Qos, Result};
