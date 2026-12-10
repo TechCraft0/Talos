@@ -38,7 +38,19 @@ jobs:
         run: sudo mount -o remount,size=2G /dev/shm
 
       - name: Run gate and produce evidence
-        run: ./scripts/verify.sh
+        run: |
+          status=0
+          ./scripts/verify.sh || status=$?
+          artifact="$(ls -t target/verify/*.md 2>/dev/null | head -n 1)"
+          if [ -n "$artifact" ]; then
+            {
+              echo "### Gate output (tail)"
+              echo '```text'
+              tail -n 80 "$artifact"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
       # 即使门禁失败也上传产物，方便定位是哪一层红。
       - name: Upload verification artifact
