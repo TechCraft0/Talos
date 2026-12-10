@@ -21,12 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # 本仓库使用 SHA-256 对象格式，而 checkout 内部 `git init` 默认建 SHA-1 仓库，
-      # 会报 "mismatched algorithms" 或 "couldn't find remote ref"。必须先改默认值。
-      - name: Match SHA-256 object format
-        run: git config --global init.defaultObjectFormat sha256
-
-      - uses: actions/checkout@v4
+      # 本仓库使用 SHA-256 对象格式，checkout 在 v6.1.0 之前固定 `git init` 成 SHA-1，
+      # 会报 "mismatched algorithms" / "couldn't find remote ref"，因此不能用 @v4。
+      - uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
