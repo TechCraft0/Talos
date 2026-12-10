@@ -300,8 +300,21 @@ fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
         .spawn()
         .context("spawn talos record")?;
 
-    // Let the recorder attach its Sensor subscriptions before injecting samples.
-    std::thread::sleep(Duration::from_millis(600));
+    // Wait for the recorder to actually attach both subscriptions instead of guessing
+    // with a fixed sleep: a slow CI runner would otherwise lose the first samples.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            observe::scan_topics(&node).is_ok_and(|topics| {
+                topics
+                    .iter()
+                    .any(|entry| entry.name == dynamic_topic && entry.subscribers >= 1)
+                    && topics
+                        .iter()
+                        .any(|entry| entry.name == fixed_topic && entry.subscribers >= 1)
+            })
+        }),
+        "talos record did not attach to both topics"
+    );
 
     let mut expected_dynamic = Vec::new();
     for index in 0..20u64 {
