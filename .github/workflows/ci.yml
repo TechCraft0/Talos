@@ -55,8 +55,13 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             if [ "$status" -ne 0 ]; then
-              msg="$(grep -m1 -i -E 'error|panicked|FAIL' "$artifact" | cut -c1-500)"
-              echo "::error title=Gate failed (exit $status)::${msg:-no error line found}"
+              awk '/^failures:$/{flag=1; next} flag && NF {print}' "$artifact" | head -n 5 > /tmp/failing.txt
+              if [ ! -s /tmp/failing.txt ]; then
+                tail -n 5 "$artifact" > /tmp/failing.txt
+              fi
+              while IFS= read -r line; do
+                echo "::error title=Gate failed (exit $status)::${line:0:400}"
+              done < /tmp/failing.txt
             fi
           fi
           exit "$status"
