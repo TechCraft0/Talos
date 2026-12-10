@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
 
@@ -44,11 +44,20 @@ jobs:
           artifact="$(ls -t target/verify/*.md 2>/dev/null | head -n 1)"
           if [ -n "$artifact" ]; then
             {
+              echo "### Toolchain"
+              echo '```text'
+              rustc -Vv
+              cargo -V
+              echo '```'
               echo "### Gate output (tail)"
               echo '```text'
               tail -n 80 "$artifact"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$status" -ne 0 ]; then
+              msg="$(grep -m1 -i -E 'error|panicked|FAIL' "$artifact" | cut -c1-500)"
+              echo "::error title=Gate failed (exit $status)::${msg:-no error line found}"
+            fi
           fi
           exit "$status"
 
