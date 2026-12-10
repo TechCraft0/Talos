@@ -4,6 +4,9 @@
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 /// Errors produced by the L1 runtime.
+///
+/// Non-exhaustive so future runtime errors can be added without breaking callers.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// iceoryx2 operation failed.

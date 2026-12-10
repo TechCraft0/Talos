@@ -25,6 +25,7 @@
 **ABI 与内存**
 
 - `MsgHeader` 的 size / align / offset 不得改动；改结构必须同步更新静态断言与 C 头测试。
+- ABI 与消息层枚举是跨语言契约，**不得加 `#[non_exhaustive]`**：运行时代码需要构造 `NodeState`、`ControlOp` 等变体，加了会让其他 crate 编译不过。只有库错误类型（如 `talos-core::Error`）和内部配置枚举可以加。
 - `MsgHeader::timestamp_ns` 必须在 payload 拷贝完成之后再写入；顺序反了，延迟测量就全部失真。
 - v0.1 的 Bypass 只接受“接收 → loan → 单次连续 memcpy → 发送”的直通实现；不要提前引入 DmaBuf 描述符。
 

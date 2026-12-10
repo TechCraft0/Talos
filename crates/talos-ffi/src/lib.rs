@@ -144,6 +144,8 @@ fn map_error(error: &Error) -> i32 {
         Error::TypeMismatch { .. } => TALOS_INVALID_ARGUMENT,
         Error::InvalidState(_) | Error::NotInitialized => TALOS_BUSY,
         Error::Ipc(_) => TALOS_INTERNAL,
+        // `Error` is non-exhaustive: runtime errors added later must not break the C ABI.
+        _ => TALOS_INTERNAL,
     }
 }
 

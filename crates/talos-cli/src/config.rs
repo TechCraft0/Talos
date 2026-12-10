@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 /// Restart policy applied by `talos up`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {
@@ -25,6 +26,7 @@ pub enum RestartPolicy {
 }
 
 /// Scalar parameter literal supported by `topology.toml`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ParamLiteral {
