@@ -422,3 +422,20 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<bool> {
     }
     Ok(true)
 }
+
+#[test]
+fn list_reports_topics_or_empty_state() -> Result<()> {
+    let output = Command::new(TALOS).arg("list").output()?;
+    assert!(
+        output.status.success(),
+        "`talos list` exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("no active publish-subscribe topics") || stdout.contains("TOPIC"),
+        "unexpected `talos list` output: {stdout}"
+    );
+    Ok(())
+}
