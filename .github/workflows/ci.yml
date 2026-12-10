@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 允许在 Actions 页面手动复跑，用于 push 事件取不到 ref 等偶发情况。
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
