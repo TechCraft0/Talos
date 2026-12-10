@@ -439,3 +439,118 @@ fn list_reports_topics_or_empty_state() -> Result<()> {
     );
     Ok(())
 }
+
+fn dynamic_details() -> TypeDetailsRecord {
+    TypeDetailsRecord {
+        payload: TypeDetail::__internal_new_from_parts(TypeVariant::Dynamic, "[u8]", 1, 64)
+            .unwrap(),
+        user_header: TypeDetail::__internal_new_from_parts(TypeVariant::FixedSize, "()", 0, 1)
+            .unwrap(),
+    }
+}
+
+#[test]
+fn hz_reports_rate_for_active_topic() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let topic = format!("/it/hz/dynamic-{}-{nanos}", std::process::id());
+
+    let node = observe::create_node(&format!("it-hz-{nanos}"))?;
+    let details = dynamic_details();
+    let publisher = RawPublisher::open_or_create(
+        &node,
+        &topic,
+        &details,
+        Some(DynamicMeta::TYPE_NAME),
+        Some(DynamicMeta::TYPE_HASH),
+    )?;
+
+    let hz = Command::new(TALOS)
+        .arg("hz")
+        .arg(&topic)
+        .arg("--latency")
+        .arg("--duration")
+        .arg("2")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn talos hz")?;
+
+    // Give `hz` time to discover the topic and attach its subscription.
+    std::thread::sleep(Duration::from_millis(400));
+    for index in 0..30u64 {
+        let mut raw = vec![0u8; 128 + 8];
+        let header = MsgHeader::new(DynamicMeta::TYPE_HASH, index, observe::monotonic_ns());
+        // SAFETY: `raw` is 136 bytes and correctly sized for a header plus payload.
+        unsafe {
+            std::ptr::write_unaligned(raw.as_mut_ptr().cast::<MsgHeader>(), header);
+        }
+        raw[128..].copy_from_slice(&index.to_le_bytes());
+        // The reader may exit before the last frames; drops are accounted for by `hz`.
+        let _ = publisher.send_raw(&raw);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let output = hz.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "`talos hz` exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&topic) && stdout.contains("Hz"),
+        "`talos hz` did not report a rate: {stdout}"
+    );
+    assert!(
+        stdout.contains("latency P50="),
+        "`talos hz --latency` did not report percentiles: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn hz_rejects_unknown_topic() -> Result<()> {
+    let missing = format!("/it/missing-{}", std::process::id());
+    let output = Command::new(TALOS)
+        .arg("hz")
+        .arg(&missing)
+        .arg("--duration")
+        .arg("1")
+        .output()?;
+    assert!(
+        !output.status.success(),
+        "`talos hz` accepted a missing topic: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("is not active"),
+        "unexpected error for a missing topic: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn top_prints_header_and_exits() -> Result<()> {
+    let output = Command::new(TALOS)
+        .arg("top")
+        .arg("--duration")
+        .arg("1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "`talos top` exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("NODE_ID") && stdout.contains("RSS(KB)"),
+        "`talos top` did not print its header: {stdout}"
+    );
+    Ok(())
+}

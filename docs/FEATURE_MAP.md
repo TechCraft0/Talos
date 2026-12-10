@@ -9,8 +9,8 @@ Agent 改完代码后，应逐项对照本表自检，而不是只说“已实�
 | :--- | :--- | :--- |
 | `talos up <profile>` | 打印节点启动；子节点在独立进程组存活；`Ctrl-C` 后子进程全部消失，`/dev/shm` 无残留 | `talos-cli/tests/integration.rs`：`supervisor_restarts_worker_and_cascades_on_sigkill`、`orphan_shm_is_reclaimed_on_next_start` |
 | `talos list` | 输出 `TOPIC / TYPE / TYPE_HASH / PAYLOAD / PUBS / SUBS` 表，或 `no active publish-subscribe topics`，退出码 0 | `talos-cli/tests/integration.rs`：`list_reports_topics_or_empty_state` |
-| `talos hz <topic> [--latency]` | 按固定周期输出实测频率（及延迟分位数），无 panic | **手工**（链路延迟由 bench 第 2 项覆盖） |
-| `talos top [--duration]` | 输出各节点 state、WaitSet 周期开销、RSS 表 | **手工** |
+| `talos hz <topic> [--latency]` | 按固定周期输出实测频率（及延迟分位数），无 panic；不存在的 topic 返回非零并提示 `is not active` | `integration.rs`：`hz_reports_rate_for_active_topic`、`hz_rejects_unknown_topic` |
+| `talos top [--duration]` | 输出各节点 state、WaitSet 周期开销、RSS 表 | `integration.rs`：`top_prints_header_and_exits` |
 | `talos ctl <node> <action> [value]` | 返回控制响应；指令往返 P99 < 2 ms | `talos-core/tests/control_plane.rs`；bench 第 4 项 |
 | `talos record <topics> -o <file>` | 生成 MCAP 文件，进程按时退出 | `integration.rs`：`mcap_record_play_roundtrip_preserves_raw_slices` |
 | `talos play <file>` | 订阅端收到的 seq 与录制内容逐条一致 | 同上 |
@@ -33,4 +33,4 @@ Agent 改完代码后，应逐项对照本表自检，而不是只说“已实�
 
 ## 已知未自动化项
 
-- `talos hz` / `talos top` 目前只有手工验收，尚无集成测试；补测试时请在上表对应行更新覆盖位置。
+- 无。（`talos hz` / `talos top` 的集成测试已补齐；新增命令时请同步本表，并为其补一条成功信号测试。）
