@@ -305,7 +305,9 @@ impl ByteSubscriber {
         }
         if timeout_ms == u64::MAX {
             loop {
-                self.wait(Duration::MAX)?;
+                if self.wait(Duration::MAX)? {
+                    return Ok(None);
+                }
                 if let Some(sample) = self.receive()? {
                     return Ok(Some(sample));
                 }
@@ -317,7 +319,9 @@ impl ByteSubscriber {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.wait(remaining)?;
+            if self.wait(remaining)? {
+                return Ok(None);
+            }
             if let Some(sample) = self.receive()? {
                 return Ok(Some(sample));
             }
@@ -327,17 +331,19 @@ impl ByteSubscriber {
         }
     }
 
-    fn wait(&self, timeout: Duration) -> Result<()> {
-        if timeout == Duration::MAX {
-            self.listener
-                .blocking_wait(|_| {})
-                .map(|_| ())
-                .map_err(|error| Error::Ipc(error.to_string()))
+    /// Waits for one event notification; returns `true` when a signal interrupted the wait.
+    fn wait(&self, timeout: Duration) -> Result<bool> {
+        let result = if timeout == Duration::MAX {
+            self.listener.blocking_wait(|_| {})
         } else {
-            self.listener
-                .timed_wait(|_| {}, timeout)
-                .map(|_| ())
-                .map_err(|error| Error::Ipc(error.to_string()))
+            self.listener.timed_wait(|_| {}, timeout)
+        };
+        match result {
+            Ok(_) => Ok(false),
+            // SIGINT/SIGTERM wakes the listener; surface it as a spurious wakeup so callers
+            // can observe their own stop flag instead of failing with an IPC error.
+            Err(iceoryx2::port::listener::ListenerWaitError::InterruptSignal) => Ok(true),
+            Err(error) => Err(Error::Ipc(error.to_string())),
         }
     }
 
