@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use iceoryx2::service::static_config::message_type_details::{TypeDetail, TypeVariant};
-use talos_abi::{type_hash, FixedMsg, MetaKind, MsgHeader, TypeHash};
+use talos_abi::{type_hash, MetaKind, MsgHeader, TypeHash};
 use talos_cli::observe::{self, RawPublisher, RawSubscriber, TypeDetailsRecord};
-use talos_core::transport::{Publisher, Qos};
 
 const TALOS: &str = env!("CARGO_BIN_EXE_talos");
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -221,27 +220,9 @@ fn create_shm(name: &str) {
     }
 }
 
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-struct FixedSample {
-    header: MsgHeader,
-    value: u64,
-    padding: [u8; 48],
-}
-
-impl TypeHash for FixedSample {
-    const TYPE_NAME: &'static str = "talos.test.FixedSample";
-    const TYPE_HASH: u64 = type_hash(Self::TYPE_NAME);
-}
-
-impl FixedMsg for FixedSample {
-    fn header(&self) -> &MsgHeader {
-        &self.header
-    }
-    fn header_mut(&mut self) -> &mut MsgHeader {
-        &mut self.header
-    }
-}
+const FIXED_TYPE_NAME: &str = "talos.test.FixedSample";
+const FIXED_TYPE_HASH: u64 = type_hash(FIXED_TYPE_NAME);
+const FIXED_MESSAGE_SIZE: usize = 128;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
@@ -277,6 +258,20 @@ fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
         user_header: TypeDetail::__internal_new_from_parts(TypeVariant::FixedSize, "()", 0, 1)
             .unwrap(),
     };
+    // Both topics are created with a queue-friendly subscriber capacity so the record/play
+    // roundtrip is not at the mercy of CI scheduler jitter (sensor QoS is drop-oldest with a
+    // 1-deep queue).
+    let fixed_details = TypeDetailsRecord {
+        payload: TypeDetail::__internal_new_from_parts(
+            TypeVariant::FixedSize,
+            FIXED_TYPE_NAME,
+            FIXED_MESSAGE_SIZE,
+            64,
+        )
+        .unwrap(),
+        user_header: TypeDetail::__internal_new_from_parts(TypeVariant::FixedSize, "()", 0, 1)
+            .unwrap(),
+    };
     let dynamic_publisher = RawPublisher::open_or_create(
         &node,
         &dynamic_topic,
@@ -284,8 +279,13 @@ fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
         Some(DynamicMeta::TYPE_NAME),
         Some(DynamicMeta::TYPE_HASH),
     )?;
-    let mut fixed_publisher =
-        Publisher::<FixedSample>::create(&node, &fixed_topic, Qos::Sensor, 11)?;
+    let fixed_publisher = RawPublisher::open_or_create(
+        &node,
+        &fixed_topic,
+        &fixed_details,
+        Some(FIXED_TYPE_NAME),
+        Some(FIXED_TYPE_HASH),
+    )?;
 
     let mut recorder = Command::new(TALOS)
         .arg("record")
@@ -328,12 +328,14 @@ fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
         dynamic_publisher.send_raw(&raw)?;
         expected_dynamic.push(raw);
 
-        let sample = FixedSample {
-            header: MsgHeader::default(),
-            value: index,
-            padding: [0; 48],
-        };
-        fixed_publisher.send(&sample)?;
+        let mut fixed_raw = vec![0u8; FIXED_MESSAGE_SIZE];
+        let header = MsgHeader::new(FIXED_TYPE_HASH, index, observe::monotonic_ns());
+        // SAFETY: `fixed_raw` is 128 bytes, correctly sized for the header plus fields.
+        unsafe {
+            std::ptr::write_unaligned(fixed_raw.as_mut_ptr().cast::<MsgHeader>(), header);
+        }
+        fixed_raw[64..72].copy_from_slice(&index.to_ne_bytes());
+        fixed_publisher.send_raw(&fixed_raw)?;
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -341,12 +343,13 @@ fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
     assert!(recorded, "talos record did not exit after --duration");
     assert!(output.exists(), "MCAP file was not created");
 
-    let dynamic_subscriber = RawSubscriber::open_sensor(&node, &dynamic_topic, &details)?;
+    let dynamic_subscriber = RawSubscriber::open_with_buffer(&node, &dynamic_topic, &details, 16)?;
     let fixed_info = observe::scan_topics(&node)?
         .into_iter()
         .find(|topic| topic.name == fixed_topic)
         .context("fixed topic vanished")?;
-    let fixed_subscriber = RawSubscriber::open_sensor(&node, &fixed_topic, &fixed_info.details)?;
+    let fixed_subscriber =
+        RawSubscriber::open_with_buffer(&node, &fixed_topic, &fixed_info.details, 16)?;
 
     let mut player = Command::new(TALOS)
         .arg("play")

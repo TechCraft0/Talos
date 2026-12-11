@@ -47,7 +47,12 @@ pub fn record(topics: &[String], output: &Path, duration: Option<u64>) -> Result
             .iter()
             .find(|entry| &entry.name == topic)
             .ok_or_else(|| anyhow!("topic {topic:?} is not active (try `talos list`)"))?;
-        let subscriber = RawSubscriber::open_sensor(&node, topic, &info.details)?;
+        // A recorder must not drop on a short scheduler stall: use the deepest queue the
+        // publishers allow instead of the 1-deep sensor default.
+        let buffer = info
+            .subscriber_max_buffer_size
+            .clamp(1, observe::PLAY_SUBSCRIBER_CAPACITY);
+        let subscriber = RawSubscriber::open_with_buffer(&node, topic, &info.details, buffer)?;
         let mut metadata = info.details.to_metadata();
         if let Some(type_hash) = info.type_hash {
             metadata.insert(META_ATTR_TYPE_NAME.to_owned(), info.type_name.clone());

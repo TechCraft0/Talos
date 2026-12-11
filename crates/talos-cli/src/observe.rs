@@ -207,6 +207,8 @@ pub struct TopicInfo {
     pub publishers: usize,
     /// Number of subscribers currently attached.
     pub subscribers: usize,
+    /// Largest subscriber queue the topic's publishers accept.
+    pub subscriber_max_buffer_size: usize,
 }
 
 impl TopicInfo {
@@ -248,6 +250,7 @@ pub fn scan_topics(node: &iceoryx2::node::Node<ipc::Service>) -> Result<Vec<Topi
         details: TypeDetailsRecord,
         type_name: String,
         type_hash: Option<u64>,
+        subscriber_max_buffer_size: usize,
     }
 
     let mut raw = Vec::new();
@@ -272,6 +275,7 @@ pub fn scan_topics(node: &iceoryx2::node::Node<ipc::Service>) -> Result<Vec<Topi
             details: type_details,
             type_name: attr_name.unwrap_or_else(|| type_details.payload_type_name()),
             type_hash: attr_hash,
+            subscriber_max_buffer_size: static_config.subscriber_max_buffer_size(),
         });
         CallbackProgression::Continue
     })
@@ -288,6 +292,7 @@ pub fn scan_topics(node: &iceoryx2::node::Node<ipc::Service>) -> Result<Vec<Topi
             details: entry.details,
             publishers,
             subscribers,
+            subscriber_max_buffer_size: entry.subscriber_max_buffer_size,
         });
     }
     topics.sort_by(|left, right| left.name.cmp(&right.name));
@@ -361,6 +366,19 @@ impl RawSubscriber {
         topic: &str,
         details: &TypeDetailsRecord,
     ) -> Result<Self> {
+        Self::open_with_buffer(node, topic, details, 1)
+    }
+
+    /// Opens an existing topic with an explicit subscriber queue depth.
+    ///
+    /// The depth is capped by the topic's `subscriber_max_buffer_size`; recording uses this so
+    /// a short scheduler stall cannot silently drop samples.
+    pub fn open_with_buffer(
+        node: &iceoryx2::node::Node<ipc::Service>,
+        topic: &str,
+        details: &TypeDetailsRecord,
+        buffer_size: usize,
+    ) -> Result<Self> {
         let name = ServiceName::new(topic).map_err(|_| anyhow!("invalid topic {topic:?}"))?;
         let payload = details.payload_override()?;
         let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_1);
@@ -377,7 +395,7 @@ impl RawSubscriber {
         .map_err(|error| anyhow!("unable to open topic {topic:?}: {error:?}"))?;
         let subscriber = service
             .subscriber_builder()
-            .buffer_size(1)
+            .buffer_size(buffer_size.max(1))
             .history_request(0)
             .create()
             .map_err(|error| anyhow!("unable to subscribe to {topic:?}: {error:?}"))?;
@@ -413,6 +431,39 @@ pub struct RawPublisher {
     details: TypeDetailsRecord,
 }
 
+/// Subscriber queue depth requested when a replay topic is created.
+pub const PLAY_SUBSCRIBER_CAPACITY: usize = 16;
+
+fn open_publish_service(
+    node: &iceoryx2::node::Node<ipc::Service>,
+    name: &ServiceName,
+    details: &TypeDetailsRecord,
+    attributes: &AttributeVerifier,
+    with_capacity: bool,
+) -> Result<PortFactory<ipc::Service, [CustomPayloadMarker], CustomHeaderMarker>> {
+    let payload = details.payload_override()?;
+    let user_header = details.user_header_override()?;
+    let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_1);
+    let mut builder = node
+        .service_builder(name)
+        .publish_subscribe::<[CustomPayloadMarker]>()
+        .user_header::<CustomHeaderMarker>()
+        .payload_alignment(alignment);
+    if with_capacity {
+        builder = builder.subscriber_max_buffer_size(PLAY_SUBSCRIBER_CAPACITY);
+    }
+    // SAFETY: `details` comes from the registry of this exact topic, so the rebuilt payload
+    // and user-header layouts match the publisher; verification is skipped on purpose.
+    unsafe {
+        builder
+            .__internal_set_payload_type_details(&payload)
+            .__internal_set_user_header_type_details(&user_header)
+            .__internal_skip_type_definition_verification()
+            .open_or_create_with_attributes(attributes)
+    }
+    .map_err(|error| anyhow!("{error:?}"))
+}
+
 impl RawPublisher {
     /// Opens an existing topic or creates it with the recorded Talos attributes.
     #[allow(clippy::too_many_arguments)]
@@ -424,28 +475,16 @@ impl RawPublisher {
         attr_type_hash: Option<u64>,
     ) -> Result<Self> {
         let name = ServiceName::new(topic).map_err(|_| anyhow!("invalid topic {topic:?}"))?;
-        let payload = details.payload_override()?;
-        let user_header = details.user_header_override()?;
-        let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_1);
-
         let attributes = match (attr_type_name, attr_type_hash) {
             (Some(type_name), Some(type_hash)) => talos_attributes(type_name, type_hash)?,
             _ => AttributeVerifier::new(),
         };
 
-        // SAFETY: `details` comes from the registry of this exact topic, so the rebuilt
-        // payload and user-header layouts match the publisher; verification is skipped on purpose.
-        let service = unsafe {
-            node.service_builder(&name)
-                .publish_subscribe::<[CustomPayloadMarker]>()
-                .user_header::<CustomHeaderMarker>()
-                .payload_alignment(alignment)
-                .__internal_set_payload_type_details(&payload)
-                .__internal_set_user_header_type_details(&user_header)
-                .__internal_skip_type_definition_verification()
-                .open_or_create_with_attributes(&attributes)
-        }
-        .map_err(|error| anyhow!("unable to open topic {topic:?}: {error:?}"))?;
+        // Prefer a queue-friendly topic; when replaying into a live topic whose publishers
+        // allow a smaller queue, fall back to the existing capacity instead of failing.
+        let service = open_publish_service(node, &name, details, &attributes, true)
+            .or_else(|_| open_publish_service(node, &name, details, &attributes, false))
+            .map_err(|error| anyhow!("unable to open topic {topic:?}: {error:?}"))?;
 
         let inner = service
             .publisher_builder()
