@@ -19,6 +19,37 @@
 #define TalosMAX_DETECTIONS 256
 
 /**
+ * FNV-1a hash of [`Imu::TYPE_NAME`]; exported as `TALOS_MSG_IMU_TYPE_HASH`.
+ */
+#define TALOS_MSG_IMU_TYPE_HASH 5554401447577686935
+
+/**
+ * FNV-1a hash of [`Odometry::TYPE_NAME`]; exported as `TALOS_MSG_ODOMETRY_TYPE_HASH`.
+ */
+#define TALOS_MSG_ODOMETRY_TYPE_HASH 11224622306262574717ull
+
+/**
+ * FNV-1a hash of [`Detection2DArray::TYPE_NAME`]; exported as
+ * `TALOS_MSG_DETECTION2D_ARRAY_TYPE_HASH`.
+ */
+#define TALOS_MSG_DETECTION2D_ARRAY_TYPE_HASH 5440290444460005116
+
+/**
+ * FNV-1a hash of [`Image::TYPE_NAME`]; exported as `TALOS_MSG_IMAGE_TYPE_HASH`.
+ */
+#define TALOS_MSG_IMAGE_TYPE_HASH 10806966935099197955ull
+
+/**
+ * FNV-1a hash of [`PointCloud::TYPE_NAME`]; exported as `TALOS_MSG_POINT_CLOUD_TYPE_HASH`.
+ */
+#define TALOS_MSG_POINT_CLOUD_TYPE_HASH 6178493558145090993
+
+/**
+ * FNV-1a hash of [`Tensor::TYPE_NAME`]; exported as `TALOS_MSG_TENSOR_TYPE_HASH`.
+ */
+#define TALOS_MSG_TENSOR_TYPE_HASH 7297604221276416551
+
+/**
  * Pixel format code stored in [`Image::pixel_format`].
  */
 enum TalosPixelFormat

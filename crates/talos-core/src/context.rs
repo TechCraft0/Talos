@@ -11,6 +11,17 @@ use iceoryx2::service::ipc;
 
 use crate::error::{Error, Result};
 
+/// Default publisher limit applied when no `iceoryx2` configuration file is supplied.
+pub const DEFAULT_MAX_PUBLISHERS: usize = 64;
+/// Default subscriber limit applied when no `iceoryx2` configuration file is supplied.
+pub const DEFAULT_MAX_SUBSCRIBERS: usize = 64;
+/// Default node limit applied when no `iceoryx2` configuration file is supplied.
+pub const DEFAULT_MAX_NODES: usize = 128;
+/// Default listener limit applied when no `iceoryx2` configuration file is supplied.
+pub const DEFAULT_MAX_LISTENERS: usize = 64;
+/// Default notifier limit applied when no `iceoryx2` configuration file is supplied.
+pub const DEFAULT_MAX_NOTIFIERS: usize = 64;
+
 /// Raw node context shared by all runtime modules.
 pub struct Context {
     node: iceoryx2::node::Node<ipc::Service>,
@@ -20,10 +31,16 @@ pub struct Context {
 
 impl Context {
     /// Creates the iceoryx2 node and applies optional CPU affinity / scheduling settings.
+    ///
+    /// The node uses Talos' raised service limits unless `TALOS_IOX2_CONFIG` points at an
+    /// explicit `iceoryx2` configuration file; `TALOS_MAX_*` variables always win so the
+    /// supervisor can inject per-deployment `[resources]` budgets.
     pub fn create(name: &str) -> Result<Self> {
         let node_name = NodeName::new(name).map_err(|_| Error::InvalidName(name.to_owned()))?;
+        let config = io_config()?;
         let node = NodeBuilder::new()
             .name(&node_name)
+            .config(&config)
             .create::<ipc::Service>()
             .map_err(|error| Error::Ipc(error.to_string()))?;
         let context = Self {
@@ -62,6 +79,72 @@ impl Context {
             }
         }
         Ok(())
+    }
+}
+
+/// Builds the iceoryx2 configuration used by every Talos node.
+fn io_config() -> Result<Config> {
+    let custom_file = std::env::var("TALOS_IOX2_CONFIG")
+        .ok()
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
+    let mut config = match custom_file {
+        Some(path) => {
+            let file = FilePath::try_from(path.as_str())
+                .map_err(|error| Error::Ipc(format!("TALOS_IOX2_CONFIG {path:?}: {error:?}")))?;
+            Config::from_file(&file)
+                .map_err(|error| Error::Ipc(format!("TALOS_IOX2_CONFIG {path:?}: {error:?}")))?
+        }
+        None => {
+            let mut config = Config::default();
+            apply_default_limits(&mut config);
+            config
+        }
+    };
+    apply_env_limits(&mut config)?;
+    Ok(config)
+}
+
+fn apply_default_limits(config: &mut Config) {
+    let publish_subscribe = &mut config.defaults.publish_subscribe;
+    publish_subscribe.max_publishers = DEFAULT_MAX_PUBLISHERS;
+    publish_subscribe.max_subscribers = DEFAULT_MAX_SUBSCRIBERS;
+    publish_subscribe.max_nodes = DEFAULT_MAX_NODES;
+    let event = &mut config.defaults.event;
+    event.max_listeners = DEFAULT_MAX_LISTENERS;
+    event.max_notifiers = DEFAULT_MAX_NOTIFIERS;
+    event.max_nodes = DEFAULT_MAX_NODES;
+}
+
+fn apply_env_limits(config: &mut Config) -> Result<()> {
+    if let Some(value) = env_limit("TALOS_MAX_PUBLISHERS")? {
+        config.defaults.publish_subscribe.max_publishers = value;
+    }
+    if let Some(value) = env_limit("TALOS_MAX_SUBSCRIBERS")? {
+        config.defaults.publish_subscribe.max_subscribers = value;
+    }
+    if let Some(value) = env_limit("TALOS_MAX_NODES")? {
+        config.defaults.publish_subscribe.max_nodes = value;
+        config.defaults.event.max_nodes = value;
+    }
+    if let Some(value) = env_limit("TALOS_MAX_LISTENERS")? {
+        config.defaults.event.max_listeners = value;
+    }
+    if let Some(value) = env_limit("TALOS_MAX_NOTIFIERS")? {
+        config.defaults.event.max_notifiers = value;
+    }
+    Ok(())
+}
+
+fn env_limit(name: &str) -> Result<Option<usize>> {
+    match std::env::var(name) {
+        Ok(text) if !text.trim().is_empty() => match text.trim().parse::<usize>() {
+            Ok(value) if value > 0 => Ok(Some(value)),
+            _ => Err(Error::InvalidName(format!(
+                "{name} must be a positive integer, got {text:?}"
+            ))),
+        },
+        _ => Ok(None),
     }
 }
 

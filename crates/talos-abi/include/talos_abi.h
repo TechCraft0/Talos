@@ -192,6 +192,37 @@ typedef int32_t TalosErrorCode;
 #endif // __cplusplus
 
 /**
+ * Quality-of-service preset selected by C/C++ callers when creating a port.
+ *
+ * The numeric values are part of the C ABI; new presets may only be appended.
+ */
+enum TalosQos
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * Latest-sample-wins sensor stream; slow consumers drop frames.
+   */
+  TalosQos_Sensor = 0,
+  /**
+   * Latched state retained so late joiners can read it immediately.
+   */
+  TalosQos_State = 1,
+  /**
+   * Reliable queue semantics; no silent overflow.
+   */
+  TalosQos_Command = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum TalosQos TalosQos;
+#else
+typedef int32_t TalosQos;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * Tag for [`ParamValue`].
  */
 enum TalosParamKind

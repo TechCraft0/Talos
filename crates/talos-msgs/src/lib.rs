@@ -395,6 +395,31 @@ impl DynamicMsg for Tensor {
     const META_KIND: MetaKind = MetaKind::Tensor;
 }
 
+/// FNV-1a hash of [`Imu::TYPE_NAME`]; exported as `TALOS_MSG_IMU_TYPE_HASH`.
+pub const IMU_TYPE_HASH: u64 = 0x4d15_32b0_26c8_9397;
+/// FNV-1a hash of [`Odometry::TYPE_NAME`]; exported as `TALOS_MSG_ODOMETRY_TYPE_HASH`.
+pub const ODOMETRY_TYPE_HASH: u64 = 0x9bc5_de84_56b4_e67d;
+/// FNV-1a hash of [`Detection2DArray::TYPE_NAME`]; exported as
+/// `TALOS_MSG_DETECTION2D_ARRAY_TYPE_HASH`.
+pub const DETECTION2D_ARRAY_TYPE_HASH: u64 = 0x4b7f_cb55_d8fd_96fc;
+/// FNV-1a hash of [`Image::TYPE_NAME`]; exported as `TALOS_MSG_IMAGE_TYPE_HASH`.
+pub const IMAGE_TYPE_HASH: u64 = 0x95fa_0f2b_71fa_ca03;
+/// FNV-1a hash of [`PointCloud::TYPE_NAME`]; exported as `TALOS_MSG_POINT_CLOUD_TYPE_HASH`.
+pub const POINT_CLOUD_TYPE_HASH: u64 = 0x55be_6b27_f447_05b1;
+/// FNV-1a hash of [`Tensor::TYPE_NAME`]; exported as `TALOS_MSG_TENSOR_TYPE_HASH`.
+pub const TENSOR_TYPE_HASH: u64 = 0x6546_4c5f_f892_6a27;
+
+// The literals above are what cbindgen can export as C macros; these assertions keep them
+// in lockstep with the type names.
+const _: () = {
+    assert!(IMU_TYPE_HASH == Imu::TYPE_HASH);
+    assert!(ODOMETRY_TYPE_HASH == Odometry::TYPE_HASH);
+    assert!(DETECTION2D_ARRAY_TYPE_HASH == Detection2DArray::TYPE_HASH);
+    assert!(IMAGE_TYPE_HASH == Image::TYPE_HASH);
+    assert!(POINT_CLOUD_TYPE_HASH == PointCloud::TYPE_HASH);
+    assert!(TENSOR_TYPE_HASH == Tensor::TYPE_HASH);
+};
+
 // Compile-time layout contract shared with the generated C headers.
 const _: () = {
     assert!(size_of::<Imu>() == 128);

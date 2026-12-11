@@ -1449,14 +1449,14 @@ dependencies = [
 
 [[package]]
 name = "talos-abi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cbindgen",
 ]
 
 [[package]]
 name = "talos-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "talos-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "talos-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "talos-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "iceoryx2",
  "libc",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "talos-example-minimal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "talos-abi",
  "talos-core",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "talos-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cbindgen",
  "libc",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "talos-msgs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cbindgen",
  "talos-abi",

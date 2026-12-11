@@ -19,16 +19,19 @@
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 use core::ffi::c_char;
-use std::ffi::CStr;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use talos_abi::{ControlCommand, MsgHeader, NodeState, ParamValue};
+use talos_abi::{ControlCommand, MsgHeader, NodeState, ParamValue, TalosQos};
 use talos_core::context::Context;
 use talos_core::control::{apply_command, ControlServer, TelemetryPublisher};
-use talos_core::raw::{ByteLoan, BytePublisher, ByteSubscriber, RawSample};
+use talos_core::raw::{
+    ByteLoan, BytePublisher, ByteSubscriber, FixedLoan, FixedPublisher, RawSample,
+};
 use talos_core::transport::Qos;
 use talos_core::wiring::{ParamTable, RemapTable};
 use talos_core::Error;
@@ -49,6 +52,8 @@ pub const TALOS_UNSUPPORTED: i32 = 5;
 pub const TALOS_BUSY: i32 = 6;
 /// Internal invariant failure.
 pub const TALOS_INTERNAL: i32 = 7;
+/// Timeout value that blocks [`talos_sub_take_timeout`] until a sample arrives.
+pub const TALOS_WAIT_FOREVER: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
 /// Opaque Talos node handle.
 pub struct Node {
@@ -80,8 +85,13 @@ struct NodeInner {
 }
 
 struct PubInner {
-    publisher: BytePublisher,
+    publisher: PublisherInner,
     state: Arc<AtomicU8>,
+}
+
+enum PublisherInner {
+    Dynamic(Box<BytePublisher>),
+    Fixed(Box<FixedPublisher>),
 }
 
 struct SubInner {
@@ -90,6 +100,7 @@ struct SubInner {
 
 enum SampleInner {
     Loan(ByteLoan<'static>),
+    FixedLoan(FixedLoan<'static>),
     Received(RawSample),
 }
 
@@ -97,6 +108,7 @@ impl SampleInner {
     fn bytes(&self) -> &[u8] {
         match self {
             SampleInner::Loan(loan) => loan.bytes(),
+            SampleInner::FixedLoan(loan) => loan.bytes(),
             SampleInner::Received(raw) => raw.bytes(),
         }
     }
@@ -104,15 +116,67 @@ impl SampleInner {
     fn payload_len(&self) -> usize {
         match self {
             SampleInner::Loan(loan) => loan.payload_len(),
-            SampleInner::Received(raw) => raw.payload().len(),
+            SampleInner::FixedLoan(loan) => loan.len(),
+            SampleInner::Received(raw) => {
+                if raw.is_dynamic() {
+                    raw.payload().len()
+                } else {
+                    raw.bytes().len()
+                }
+            }
         }
     }
 
     fn payload_base(&mut self) -> *mut u8 {
         match self {
             SampleInner::Loan(loan) => loan.payload_mut().as_mut_ptr(),
-            SampleInner::Received(raw) => raw.payload().as_ptr() as *mut u8,
+            SampleInner::FixedLoan(loan) => loan.bytes_mut().as_mut_ptr(),
+            SampleInner::Received(raw) => {
+                if raw.is_dynamic() {
+                    raw.payload().as_ptr() as *mut u8
+                } else {
+                    raw.bytes().as_ptr() as *mut u8
+                }
+            }
         }
+    }
+
+    fn meta_ptr(&mut self) -> *mut u8 {
+        match self {
+            SampleInner::Loan(loan) => loan.meta_mut().as_mut_ptr(),
+            SampleInner::FixedLoan(_) => core::ptr::null_mut(),
+            SampleInner::Received(raw) => match raw.meta() {
+                Some(meta) => meta.as_ptr() as *mut u8,
+                None => core::ptr::null_mut(),
+            },
+        }
+    }
+}
+
+thread_local! {
+    /// Last human-readable failure of the calling thread (`talos_last_error`).
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").expect("empty CString"));
+}
+
+fn set_last_error(message: &str) {
+    let sanitized = message.replace('\0', " ");
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() =
+            CString::new(sanitized).unwrap_or_else(|_| CString::new("").expect("empty CString"));
+    });
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = CString::new("").expect("empty CString");
+    });
+}
+
+fn qos_from_abi(qos: TalosQos) -> Qos {
+    match qos {
+        TalosQos::Sensor => Qos::Sensor,
+        TalosQos::State => Qos::State,
+        TalosQos::Command => Qos::Command,
     }
 }
 
@@ -230,8 +294,9 @@ fn worker_main(
 /// Creates a Talos node, applying `TALOS_CPU_MASK`, `TALOS_PRIORITY`, `TALOS_REMAP_*` and
 /// `TALOS_PARAM_*` from the environment.
 ///
-/// Returns `NULL` on failure. The returned handle must be destroyed with
-/// [`talos_node_destroy`] after all publishers and subscriptions have been destroyed.
+/// Returns `NULL` on failure; call [`talos_last_error`] for the reason. The returned handle
+/// must be destroyed with [`talos_node_destroy`] after all publishers and subscriptions have
+/// been destroyed.
 ///
 /// # Safety
 ///
@@ -239,12 +304,22 @@ fn worker_main(
 #[no_mangle]
 pub unsafe extern "C" fn talos_node_create(name: *const c_char) -> *mut Node {
     // SAFETY: this function's contract requires `name` to point at a NUL-terminated string.
-    let Ok(name) = (unsafe { c_str(name) }) else {
-        return core::ptr::null_mut();
+    let name = match unsafe { c_str(name) } {
+        Ok(name) => name,
+        Err(_) => {
+            set_last_error("talos_node_create: name is NULL or not valid UTF-8");
+            return core::ptr::null_mut();
+        }
     };
     match Node::create(name) {
-        Ok(node) => Box::into_raw(Box::new(node)),
-        Err(_) => core::ptr::null_mut(),
+        Ok(node) => {
+            clear_last_error();
+            Box::into_raw(Box::new(node))
+        }
+        Err(error) => {
+            set_last_error(&format!("talos_node_create({name:?}) failed: {error}"));
+            core::ptr::null_mut()
+        }
     }
 }
 
@@ -515,20 +590,23 @@ pub unsafe extern "C" fn talos_node_get_param_f64(
 
 /// Creates a dynamic byte publisher. `topic` is resolved through `TALOS_REMAP_*`.
 ///
-/// The topic is created with `Qos::Sensor` semantics (latest sample wins, no backpressure)
-/// and 64-byte payload alignment, matching [`talos_core::transport::DynamicPublisher`].
+/// The topic is created with the requested `qos` preset and 64-byte payload alignment,
+/// matching [`talos_core::transport::DynamicPublisher`].
 ///
 /// # Safety
 ///
-/// `node`, `topic` and `type_name` must be valid; `type_name` is a NUL-terminated string.
+/// `node`, `topic` and `type_name` must be valid; `type_name` is a NUL-terminated string and
+/// `qos` must be a valid [`TalosQos`].
 #[no_mangle]
 pub unsafe extern "C" fn talos_pub_create(
     node: *mut Node,
     topic: *const c_char,
     type_name: *const c_char,
     type_hash: u64,
+    qos: TalosQos,
 ) -> *mut Pub {
     if node.is_null() {
+        set_last_error("talos_pub_create: node is NULL");
         return core::ptr::null_mut();
     }
     // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
@@ -538,6 +616,7 @@ pub unsafe extern "C" fn talos_pub_create(
     // SAFETY: this function's contract requires both `topic` and `type_name` to point at
     // NUL-terminated strings.
     let (Ok(topic), Ok(type_name)) = (unsafe { c_str(topic) }, unsafe { c_str(type_name) }) else {
+        set_last_error("talos_pub_create: topic or type_name is NULL/not UTF-8");
         return core::ptr::null_mut();
     };
     let resolved = node.inner.remap.resolve(topic);
@@ -546,17 +625,80 @@ pub unsafe extern "C" fn talos_pub_create(
         resolved,
         type_name,
         type_hash,
-        Qos::Sensor,
+        qos_from_abi(qos),
         64,
         node.inner.context.node_id(),
     ) {
-        Ok(publisher) => Box::into_raw(Box::new(Pub {
-            inner: Box::new(PubInner {
-                publisher,
-                state: node.inner.state.clone(),
-            }),
-        })),
-        Err(_) => core::ptr::null_mut(),
+        Ok(publisher) => {
+            clear_last_error();
+            Box::into_raw(Box::new(Pub {
+                inner: Box::new(PubInner {
+                    publisher: PublisherInner::Dynamic(Box::new(publisher)),
+                    state: node.inner.state.clone(),
+                }),
+            }))
+        }
+        Err(error) => {
+            set_last_error(&format!("talos_pub_create({resolved:?}) failed: {error}"));
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// Creates a fixed-size publisher (track A). `payload_size` is `sizeof(T)` and must be a
+/// multiple of 64; the chunk layout is identical to [`talos_core::transport::Publisher<T>`].
+///
+/// Returns `NULL` on failure; call [`talos_last_error`].
+///
+/// # Safety
+///
+/// `node`, `topic` and `type_name` must be valid; `type_name` is a NUL-terminated string and
+/// `qos` must be a valid [`TalosQos`].
+#[no_mangle]
+pub unsafe extern "C" fn talos_pub_create_fixed(
+    node: *mut Node,
+    topic: *const c_char,
+    type_name: *const c_char,
+    type_hash: u64,
+    payload_size: u32,
+    qos: TalosQos,
+) -> *mut Pub {
+    if node.is_null() {
+        set_last_error("talos_pub_create_fixed: node is NULL");
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `node` is non-null (checked above) and points to a live handle by contract.
+    let node = unsafe { &*node };
+    // SAFETY: this function's contract requires both strings to be NUL-terminated.
+    let (Ok(topic), Ok(type_name)) = (unsafe { c_str(topic) }, unsafe { c_str(type_name) }) else {
+        set_last_error("talos_pub_create_fixed: topic or type_name is NULL/not UTF-8");
+        return core::ptr::null_mut();
+    };
+    let resolved = node.inner.remap.resolve(topic);
+    match FixedPublisher::open_or_create(
+        node.inner.context.node(),
+        resolved,
+        type_name,
+        type_hash,
+        qos_from_abi(qos),
+        payload_size as usize,
+        node.inner.context.node_id(),
+    ) {
+        Ok(publisher) => {
+            clear_last_error();
+            Box::into_raw(Box::new(Pub {
+                inner: Box::new(PubInner {
+                    publisher: PublisherInner::Fixed(Box::new(publisher)),
+                    state: node.inner.state.clone(),
+                }),
+            }))
+        }
+        Err(error) => {
+            set_last_error(&format!(
+                "talos_pub_create_fixed({resolved:?}, {payload_size} bytes) failed: {error}"
+            ));
+            core::ptr::null_mut()
+        }
     }
 }
 
@@ -577,11 +719,13 @@ pub unsafe extern "C" fn talos_pub_destroy(publisher: *mut Pub) {
 
 /// Loans `payload_len` writable payload bytes and returns the loan plus a pointer to the
 /// payload (offset 128 inside the chunk). The 64-byte metadata block is zeroed and the
-/// 64-byte [`MsgHeader`] is already stamped with a fresh sequence number and timestamp.
+/// 64-byte [`MsgHeader`] is already stamped; `timestamp_ns` is written by
+/// [`talos_pub_commit`] after the payload copy.
 ///
 /// # Safety
 ///
-/// `publisher` must be valid; `out_sample` and `out_bytes` must be writable pointers.
+/// `publisher` must be a dynamic publisher; `out_sample` and `out_bytes` must be writable
+/// pointers.
 #[no_mangle]
 pub unsafe extern "C" fn talos_pub_loan_bytes(
     publisher: *mut Pub,
@@ -595,9 +739,18 @@ pub unsafe extern "C" fn talos_pub_loan_bytes(
     // SAFETY: `publisher` was checked non-null and by contract points to a live `Pub` handle
     // that outlives this call, so the reference is valid for the duration of the borrow.
     let publisher = unsafe { &*publisher };
-    let loan = match publisher.inner.publisher.loan(payload_len as usize) {
+    let PublisherInner::Dynamic(dynamic) = &publisher.inner.publisher else {
+        set_last_error("talos_pub_loan_bytes: publisher is fixed-size");
+        return TALOS_INVALID_ARGUMENT;
+    };
+    let loan = match dynamic.loan(payload_len as usize) {
         Ok(loan) => loan,
-        Err(error) => return map_error(&error),
+        Err(error) => {
+            set_last_error(&format!(
+                "talos_pub_loan_bytes({payload_len}) failed: {error}"
+            ));
+            return map_error(&error);
+        }
     };
     // SAFETY: `ByteLoan` carries only a phantom borrow; the C caller keeps the publisher
     // alive for the whole loan lifetime by contract.
@@ -616,24 +769,71 @@ pub unsafe extern "C" fn talos_pub_loan_bytes(
     TALOS_OK
 }
 
-/// Returns the writable 64-byte metadata block (offset 64) of a loaned sample, or `NULL`
-/// for a received sample.
+/// Loans one whole fixed-size message and returns the loan plus a pointer to its first byte
+/// (offset 0). The caller writes every byte; [`talos_pub_commit`] re-stamps the header and
+/// the commit timestamp.
 ///
 /// # Safety
 ///
-/// `sample` must be a live loan created by [`talos_pub_loan_bytes`].
+/// `publisher` must be a fixed-size publisher; `out_sample` and `out_bytes` must be writable
+/// pointers.
+#[no_mangle]
+pub unsafe extern "C" fn talos_pub_loan_fixed(
+    publisher: *mut Pub,
+    out_sample: *mut *mut Sample,
+    out_bytes: *mut *mut u8,
+) -> i32 {
+    if publisher.is_null() || out_sample.is_null() || out_bytes.is_null() {
+        return TALOS_INVALID_ARGUMENT;
+    }
+    // SAFETY: `publisher` was checked non-null and by contract points to a live `Pub` handle
+    // that outlives this call, so the reference is valid for the duration of the borrow.
+    let publisher = unsafe { &*publisher };
+    let PublisherInner::Fixed(fixed) = &publisher.inner.publisher else {
+        set_last_error("talos_pub_loan_fixed: publisher is dynamic");
+        return TALOS_INVALID_ARGUMENT;
+    };
+    let loan = match fixed.loan() {
+        Ok(loan) => loan,
+        Err(error) => {
+            set_last_error(&format!("talos_pub_loan_fixed failed: {error}"));
+            return map_error(&error);
+        }
+    };
+    // SAFETY: `FixedLoan` carries only a phantom borrow; the C caller keeps the publisher
+    // alive for the whole loan lifetime by contract.
+    let loan: FixedLoan<'static> = unsafe { core::mem::transmute(loan) };
+    let mut sample = Box::new(Sample {
+        inner: Box::new(SampleInner::FixedLoan(loan)),
+    });
+    let bytes = sample.inner.payload_base();
+    // SAFETY: every out-pointer was checked non-null and is writable per this function's
+    // contract; `sample` was just allocated and `bytes` points into its chunk.
+    unsafe {
+        *out_sample = Box::into_raw(sample);
+        *out_bytes = bytes;
+    }
+    TALOS_OK
+}
+
+/// Returns the 64-byte metadata block (offset 64) of a sample, or `NULL` when the sample has
+/// none (fixed-size messages).
+///
+/// The pointer is writable for a loan and read-only for a received sample, so
+/// `talos_sample_meta(sub_sample)` gives subscribers the same view publishers wrote.
+///
+/// # Safety
+///
+/// `sample` must be a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn talos_sample_meta(sample: *mut Sample) -> *mut u8 {
     if sample.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `sample` was checked non-null and by contract is a live loan handle returned by
-    // `talos_pub_loan_bytes`; it is borrowed mutably only for the duration of this call.
+    // SAFETY: `sample` was checked non-null and by contract is a live handle; it is borrowed
+    // mutably only for the duration of this call.
     let sample = unsafe { &mut *sample };
-    match sample.inner.as_mut() {
-        SampleInner::Loan(loan) => loan.meta_mut().as_mut_ptr(),
-        SampleInner::Received(_) => core::ptr::null_mut(),
-    }
+    sample.inner.meta_ptr()
 }
 
 /// Returns the read-only 64-byte [`MsgHeader`] of a sample.
@@ -652,8 +852,11 @@ pub unsafe extern "C" fn talos_sample_header(sample: *const Sample) -> *const Ms
     sample.inner.bytes().as_ptr().cast::<MsgHeader>()
 }
 
-/// Returns the payload pointer of a sample (writable for loans, read-only for received
-/// samples) or `NULL` when the handle is invalid.
+/// Returns the payload pointer of a sample or `NULL` when the handle is invalid.
+///
+/// Dynamic samples return the payload at offset 128 (after the header and metadata block);
+/// fixed-size samples return the first byte of the whole message (offset 0), so `T*` casts
+/// line up with the bytes written by a fixed publisher.
 ///
 /// # Safety
 ///
@@ -683,14 +886,33 @@ pub unsafe extern "C" fn talos_sample_payload_len(sample: *const Sample) -> u32 
     (unsafe { (&*sample).inner.payload_len() }) as u32
 }
 
-/// Publishes a loaned sample. When the node is `Paused` the loan is discarded without
-/// sending, which makes the control plane observable from external nodes.
+/// Publishes a loaned sample, stamping `MsgHeader::timestamp_ns` after the payload was
+/// written. When the node is `Paused` the loan is discarded without sending, which makes the
+/// control plane observable from external nodes.
 ///
 /// # Safety
 ///
 /// `publisher` must be the publisher that created `sample`; the sample is consumed.
 #[no_mangle]
 pub unsafe extern "C" fn talos_pub_commit(publisher: *mut Pub, sample: *mut Sample) -> i32 {
+    commit_impl(publisher, sample, None)
+}
+
+/// Publishes a loaned sample with an explicit hardware capture timestamp.
+///
+/// # Safety
+///
+/// `publisher` must be the publisher that created `sample`; the sample is consumed.
+#[no_mangle]
+pub unsafe extern "C" fn talos_pub_commit_at(
+    publisher: *mut Pub,
+    sample: *mut Sample,
+    timestamp_ns: u64,
+) -> i32 {
+    commit_impl(publisher, sample, Some(timestamp_ns))
+}
+
+fn commit_impl(publisher: *mut Pub, sample: *mut Sample, timestamp_ns: Option<u64>) -> i32 {
     if publisher.is_null() || sample.is_null() {
         return TALOS_INVALID_ARGUMENT;
     }
@@ -698,23 +920,44 @@ pub unsafe extern "C" fn talos_pub_commit(publisher: *mut Pub, sample: *mut Samp
     // that outlives this call, so the reference is valid for the duration of the borrow.
     let publisher = unsafe { &*publisher };
     // SAFETY: `sample` was checked non-null and by contract was produced by `Box::into_raw`
-    // (in `talos_pub_loan_bytes` or `talos_sub_take`); this function consumes the handle, so
-    // this `Box::from_raw` is the unique reclaim of that allocation.
+    // (in `talos_pub_loan_bytes`, `talos_pub_loan_fixed` or `talos_sub_take`); this function
+    // consumes the handle, so this `Box::from_raw` is the unique reclaim.
     let sample = unsafe { Box::from_raw(sample) };
+    if publisher.inner.state.load(Ordering::Relaxed) == node_state_to_u8(NodeState::Paused) {
+        return TALOS_OK;
+    }
     let Sample { inner } = *sample;
-    match *inner {
-        SampleInner::Loan(loan) => {
-            if publisher.inner.state.load(Ordering::Relaxed) == node_state_to_u8(NodeState::Paused)
-            {
-                drop(loan);
-                return TALOS_OK;
-            }
-            match publisher.inner.publisher.commit(loan) {
+    match (&publisher.inner.publisher, *inner) {
+        (PublisherInner::Dynamic(dynamic), SampleInner::Loan(loan)) => {
+            let result = match timestamp_ns {
+                Some(timestamp_ns) => dynamic.commit_at(loan, timestamp_ns),
+                None => dynamic.commit(loan),
+            };
+            match result {
                 Ok(()) => TALOS_OK,
-                Err(error) => map_error(&error),
+                Err(error) => {
+                    set_last_error(&format!("talos_pub_commit failed: {error}"));
+                    map_error(&error)
+                }
             }
         }
-        SampleInner::Received(_) => TALOS_INVALID_ARGUMENT,
+        (PublisherInner::Fixed(fixed), SampleInner::FixedLoan(loan)) => {
+            let result = match timestamp_ns {
+                Some(timestamp_ns) => fixed.commit_at(loan, timestamp_ns),
+                None => fixed.commit(loan),
+            };
+            match result {
+                Ok(()) => TALOS_OK,
+                Err(error) => {
+                    set_last_error(&format!("talos_pub_commit failed: {error}"));
+                    map_error(&error)
+                }
+            }
+        }
+        _ => {
+            set_last_error("talos_pub_commit: publisher and sample kinds do not match");
+            TALOS_INVALID_ARGUMENT
+        }
     }
 }
 
@@ -735,31 +978,80 @@ pub unsafe extern "C" fn talos_sample_release(sample: *mut Sample) -> i32 {
     TALOS_OK
 }
 
-/// Opens an existing topic for raw reads. Returns `NULL` when the topic is not available.
+/// Opens an existing topic for raw reads with the requested `qos`. Returns `NULL` when the
+/// topic is not available; call [`talos_last_error`].
 ///
 /// # Safety
 ///
-/// `node` must be valid and `topic` a NUL-terminated string.
+/// `node` must be valid, `topic` a NUL-terminated string and `qos` a valid [`TalosQos`].
 #[no_mangle]
-pub unsafe extern "C" fn talos_sub_create(node: *mut Node, topic: *const c_char) -> *mut Sub {
+pub unsafe extern "C" fn talos_sub_create(
+    node: *mut Node,
+    topic: *const c_char,
+    qos: TalosQos,
+) -> *mut Sub {
+    open_sub(node, topic, None, qos)
+}
+
+/// Opens an existing fixed-size topic for raw reads, verifying `payload_size` matches the
+/// publisher. Returns `NULL` on failure; call [`talos_last_error`].
+///
+/// # Safety
+///
+/// `node` must be valid, `topic` a NUL-terminated string and `qos` a valid [`TalosQos`].
+#[no_mangle]
+pub unsafe extern "C" fn talos_sub_create_fixed(
+    node: *mut Node,
+    topic: *const c_char,
+    payload_size: u32,
+    qos: TalosQos,
+) -> *mut Sub {
+    open_sub(node, topic, Some(payload_size as usize), qos)
+}
+
+fn open_sub(
+    node: *mut Node,
+    topic: *const c_char,
+    expected_payload_size: Option<usize>,
+    qos: TalosQos,
+) -> *mut Sub {
     if node.is_null() {
+        set_last_error("talos_sub_create: node is NULL");
         return core::ptr::null_mut();
     }
-    // SAFETY: `node` is non-null (checked by this export or by its only callers) and by
-    // contract points to a live `Node` handle that outlives this call, so the reference is
-    // valid for the duration of the borrow.
+    // SAFETY: `node` is non-null (checked above) and by contract points to a live `Node`
+    // handle that outlives this call.
     let node = unsafe { &*node };
     // SAFETY: this function's contract requires `topic` to point at a NUL-terminated string.
     let Ok(topic) = (unsafe { c_str(topic) }) else {
+        set_last_error("talos_sub_create: topic is NULL or not valid UTF-8");
         return core::ptr::null_mut();
     };
     let resolved = node.inner.remap.resolve(topic);
-    match ByteSubscriber::open(node.inner.context.node(), resolved, Qos::Sensor) {
-        Ok(subscriber) => Box::into_raw(Box::new(Sub {
-            inner: Box::new(SubInner { subscriber }),
-        })),
-        Err(_) => core::ptr::null_mut(),
+    let subscriber =
+        match ByteSubscriber::open(node.inner.context.node(), resolved, qos_from_abi(qos)) {
+            Ok(subscriber) => subscriber,
+            Err(error) => {
+                set_last_error(&format!("talos_sub_create({resolved:?}) failed: {error}"));
+                return core::ptr::null_mut();
+            }
+        };
+    let details = subscriber.details();
+    if let Some(expected) = expected_payload_size {
+        if details.is_dynamic() || details.payload_size() != expected {
+            set_last_error(&format!(
+                "talos_sub_create_fixed({resolved:?}): expected a {expected}-byte fixed topic, \
+                 found {} bytes (dynamic={})",
+                details.payload_size(),
+                details.is_dynamic()
+            ));
+            return core::ptr::null_mut();
+        }
     }
+    clear_last_error();
+    Box::into_raw(Box::new(Sub {
+        inner: Box::new(SubInner { subscriber }),
+    }))
 }
 
 /// Destroys a subscription.
@@ -805,17 +1097,24 @@ pub unsafe extern "C" fn talos_sub_take(
     // SAFETY: `subscription` was checked non-null and by contract points to a live `Sub`
     // handle that outlives this call.
     let subscription = unsafe { &*subscription };
-    let raw = match subscription.inner.subscriber.take(timeout_ms) {
+    let raw = match subscription
+        .inner
+        .subscriber
+        .take_timeout(timeout_ms as u64)
+    {
         Ok(Some(raw)) => raw,
         Ok(None) => return TALOS_TIMEOUT,
-        Err(error) => return map_error(&error),
+        Err(error) => {
+            set_last_error(&format!("talos_sub_take failed: {error}"));
+            return map_error(&error);
+        }
     };
-    let header = raw.bytes().as_ptr().cast::<MsgHeader>();
-    let payload = raw.payload().as_ptr();
-    let payload_len = raw.payload().len() as u32;
-    let sample = Box::new(Sample {
+    let mut sample = Box::new(Sample {
         inner: Box::new(SampleInner::Received(raw)),
     });
+    let header = sample.inner.bytes().as_ptr().cast::<MsgHeader>();
+    let payload = sample.inner.payload_base() as *const u8;
+    let payload_len = sample.inner.payload_len() as u32;
     // SAFETY: every out-pointer was checked non-null and is writable per this function's
     // contract; `header` and `payload` borrow the chunk owned by `sample`, which is moved
     // here and outlives the returned pointers until the sample is released.
@@ -824,6 +1123,46 @@ pub unsafe extern "C" fn talos_sub_take(
         *out_header = header;
         *out_payload = payload;
         *out_payload_len = payload_len;
+    }
+    TALOS_OK
+}
+
+/// Event-driven receive: `0` polls once, [`TALOS_WAIT_FOREVER`] blocks, any other value
+/// waits up to that many milliseconds without the 1 ms polling floor of [`talos_sub_take`].
+///
+/// On success `out_sample` owns the received chunk; read it with [`talos_sample_header`],
+/// [`talos_sample_meta`] and [`talos_sample_payload`], then release it with
+/// [`talos_sample_release`].
+///
+/// # Safety
+///
+/// `subscription` must be valid and `out_sample` writable.
+#[no_mangle]
+pub unsafe extern "C" fn talos_sub_take_timeout(
+    subscription: *mut Sub,
+    timeout_ms: u64,
+    out_sample: *mut *mut Sample,
+) -> i32 {
+    if subscription.is_null() || out_sample.is_null() {
+        return TALOS_INVALID_ARGUMENT;
+    }
+    // SAFETY: `subscription` was checked non-null and by contract points to a live `Sub`
+    // handle that outlives this call.
+    let subscription = unsafe { &*subscription };
+    let raw = match subscription.inner.subscriber.take_timeout(timeout_ms) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return TALOS_TIMEOUT,
+        Err(error) => {
+            set_last_error(&format!("talos_sub_take_timeout failed: {error}"));
+            return map_error(&error);
+        }
+    };
+    let sample = Box::new(Sample {
+        inner: Box::new(SampleInner::Received(raw)),
+    });
+    // SAFETY: `out_sample` was checked non-null and is writable for one pointer.
+    unsafe {
+        *out_sample = Box::into_raw(sample);
     }
     TALOS_OK
 }
@@ -843,6 +1182,31 @@ pub extern "C" fn talos_strerror(code: i32) -> *const c_char {
         _ => c"unknown error",
     };
     message.as_ptr()
+}
+
+/// Returns the human-readable reason of the last failing call on this thread.
+///
+/// The pointer stays valid until the next failing call on the same thread and is never
+/// `NULL`; an empty string means "no error recorded".
+#[no_mangle]
+pub extern "C" fn talos_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Computes the FNV-1a 64-bit hash of a type name, matching `TALOS_MSG_*_TYPE_HASH`.
+///
+/// Returns `0` when `name` is `NULL` or not valid UTF-8.
+///
+/// # Safety
+///
+/// `name` must be `NULL` or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn talos_fnv1a64(name: *const c_char) -> u64 {
+    // SAFETY: this function's contract requires `name` to be NULL or NUL-terminated.
+    match unsafe { c_str(name) } {
+        Ok(name) => talos_abi::type_hash(name),
+        Err(_) => 0,
+    }
 }
 
 /// Returns the ABI contract version so C callers can verify the library.

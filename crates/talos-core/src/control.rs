@@ -106,6 +106,11 @@ pub struct ControlResponse {
     pub reserved: [u8; 32],
 }
 
+impl TypeHash for ControlResponse {
+    const TYPE_NAME: &'static str = "talos.core.ControlResponse";
+    const TYPE_HASH: u64 = type_hash("talos.core.ControlResponse");
+}
+
 impl ControlResponse {
     /// Builds a successful response.
     pub fn success(request_id: u64, state: NodeState) -> Self {

@@ -54,6 +54,11 @@
 #define TalosINTERNAL 7
 
 /**
+ * Timeout value that blocks [`talos_sub_take_timeout`] until a sample arrives.
+ */
+#define TALOS_WAIT_FOREVER 18446744073709551615ull
+
+/**
  * Opaque Talos node handle.
  */
 typedef struct TalosNode TalosNode;
@@ -81,8 +86,9 @@ extern "C" {
  * Creates a Talos node, applying `TALOS_CPU_MASK`, `TALOS_PRIORITY`, `TALOS_REMAP_*` and
  * `TALOS_PARAM_*` from the environment.
  *
- * Returns `NULL` on failure. The returned handle must be destroyed with
- * [`talos_node_destroy`] after all publishers and subscriptions have been destroyed.
+ * Returns `NULL` on failure; call [`talos_last_error`] for the reason. The returned handle
+ * must be destroyed with [`talos_node_destroy`] after all publishers and subscriptions have
+ * been destroyed.
  *
  * # Safety
  *
@@ -162,17 +168,37 @@ int32_t talos_node_get_param_f64(const struct TalosNode *node, const char *key, 
 /**
  * Creates a dynamic byte publisher. `topic` is resolved through `TALOS_REMAP_*`.
  *
- * The topic is created with `Qos::Sensor` semantics (latest sample wins, no backpressure)
- * and 64-byte payload alignment, matching [`talos_core::transport::DynamicPublisher`].
+ * The topic is created with the requested `qos` preset and 64-byte payload alignment,
+ * matching [`talos_core::transport::DynamicPublisher`].
  *
  * # Safety
  *
- * `node`, `topic` and `type_name` must be valid; `type_name` is a NUL-terminated string.
+ * `node`, `topic` and `type_name` must be valid; `type_name` is a NUL-terminated string and
+ * `qos` must be a valid [`TalosQos`].
  */
 struct TalosPub *talos_pub_create(struct TalosNode *node,
                                   const char *topic,
                                   const char *type_name,
-                                  uint64_t type_hash);
+                                  uint64_t type_hash,
+                                  TalosQos qos);
+
+/**
+ * Creates a fixed-size publisher (track A). `payload_size` is `sizeof(T)` and must be a
+ * multiple of 64; the chunk layout is identical to [`talos_core::transport::Publisher<T>`].
+ *
+ * Returns `NULL` on failure; call [`talos_last_error`].
+ *
+ * # Safety
+ *
+ * `node`, `topic` and `type_name` must be valid; `type_name` is a NUL-terminated string and
+ * `qos` must be a valid [`TalosQos`].
+ */
+struct TalosPub *talos_pub_create_fixed(struct TalosNode *node,
+                                        const char *topic,
+                                        const char *type_name,
+                                        uint64_t type_hash,
+                                        uint32_t payload_size,
+                                        TalosQos qos);
 
 /**
  * Destroys a publisher. All outstanding loans must be released first.
@@ -186,11 +212,13 @@ void talos_pub_destroy(struct TalosPub *publisher);
 /**
  * Loans `payload_len` writable payload bytes and returns the loan plus a pointer to the
  * payload (offset 128 inside the chunk). The 64-byte metadata block is zeroed and the
- * 64-byte [`MsgHeader`] is already stamped with a fresh sequence number and timestamp.
+ * 64-byte [`MsgHeader`] is already stamped; `timestamp_ns` is written by
+ * [`talos_pub_commit`] after the payload copy.
  *
  * # Safety
  *
- * `publisher` must be valid; `out_sample` and `out_bytes` must be writable pointers.
+ * `publisher` must be a dynamic publisher; `out_sample` and `out_bytes` must be writable
+ * pointers.
  */
 int32_t talos_pub_loan_bytes(struct TalosPub *publisher,
                              uint32_t payload_len,
@@ -198,12 +226,29 @@ int32_t talos_pub_loan_bytes(struct TalosPub *publisher,
                              uint8_t **out_bytes);
 
 /**
- * Returns the writable 64-byte metadata block (offset 64) of a loaned sample, or `NULL`
- * for a received sample.
+ * Loans one whole fixed-size message and returns the loan plus a pointer to its first byte
+ * (offset 0). The caller writes every byte; [`talos_pub_commit`] re-stamps the header and
+ * the commit timestamp.
  *
  * # Safety
  *
- * `sample` must be a live loan created by [`talos_pub_loan_bytes`].
+ * `publisher` must be a fixed-size publisher; `out_sample` and `out_bytes` must be writable
+ * pointers.
+ */
+int32_t talos_pub_loan_fixed(struct TalosPub *publisher,
+                             struct TalosSample **out_sample,
+                             uint8_t **out_bytes);
+
+/**
+ * Returns the 64-byte metadata block (offset 64) of a sample, or `NULL` when the sample has
+ * none (fixed-size messages).
+ *
+ * The pointer is writable for a loan and read-only for a received sample, so
+ * `talos_sample_meta(sub_sample)` gives subscribers the same view publishers wrote.
+ *
+ * # Safety
+ *
+ * `sample` must be a live handle.
  */
 uint8_t *talos_sample_meta(struct TalosSample *sample);
 
@@ -217,8 +262,11 @@ uint8_t *talos_sample_meta(struct TalosSample *sample);
 const TalosMsgHeader *talos_sample_header(const struct TalosSample *sample);
 
 /**
- * Returns the payload pointer of a sample (writable for loans, read-only for received
- * samples) or `NULL` when the handle is invalid.
+ * Returns the payload pointer of a sample or `NULL` when the handle is invalid.
+ *
+ * Dynamic samples return the payload at offset 128 (after the header and metadata block);
+ * fixed-size samples return the first byte of the whole message (offset 0), so `T*` casts
+ * line up with the bytes written by a fixed publisher.
  *
  * # Safety
  *
@@ -236,14 +284,26 @@ uint8_t *talos_sample_payload(struct TalosSample *sample);
 uint32_t talos_sample_payload_len(const struct TalosSample *sample);
 
 /**
- * Publishes a loaned sample. When the node is `Paused` the loan is discarded without
- * sending, which makes the control plane observable from external nodes.
+ * Publishes a loaned sample, stamping `MsgHeader::timestamp_ns` after the payload was
+ * written. When the node is `Paused` the loan is discarded without sending, which makes the
+ * control plane observable from external nodes.
  *
  * # Safety
  *
  * `publisher` must be the publisher that created `sample`; the sample is consumed.
  */
 int32_t talos_pub_commit(struct TalosPub *publisher, struct TalosSample *sample);
+
+/**
+ * Publishes a loaned sample with an explicit hardware capture timestamp.
+ *
+ * # Safety
+ *
+ * `publisher` must be the publisher that created `sample`; the sample is consumed.
+ */
+int32_t talos_pub_commit_at(struct TalosPub *publisher,
+                            struct TalosSample *sample,
+                            uint64_t timestamp_ns);
 
 /**
  * Releases a sample handle. Loaned samples are returned to the pool without publishing.
@@ -255,13 +315,27 @@ int32_t talos_pub_commit(struct TalosPub *publisher, struct TalosSample *sample)
 int32_t talos_sample_release(struct TalosSample *sample);
 
 /**
- * Opens an existing topic for raw reads. Returns `NULL` when the topic is not available.
+ * Opens an existing topic for raw reads with the requested `qos`. Returns `NULL` when the
+ * topic is not available; call [`talos_last_error`].
  *
  * # Safety
  *
- * `node` must be valid and `topic` a NUL-terminated string.
+ * `node` must be valid, `topic` a NUL-terminated string and `qos` a valid [`TalosQos`].
  */
-struct TalosSub *talos_sub_create(struct TalosNode *node, const char *topic);
+struct TalosSub *talos_sub_create(struct TalosNode *node, const char *topic, TalosQos qos);
+
+/**
+ * Opens an existing fixed-size topic for raw reads, verifying `payload_size` matches the
+ * publisher. Returns `NULL` on failure; call [`talos_last_error`].
+ *
+ * # Safety
+ *
+ * `node` must be valid, `topic` a NUL-terminated string and `qos` a valid [`TalosQos`].
+ */
+struct TalosSub *talos_sub_create_fixed(struct TalosNode *node,
+                                        const char *topic,
+                                        uint32_t payload_size,
+                                        TalosQos qos);
 
 /**
  * Destroys a subscription.
@@ -290,9 +364,44 @@ int32_t talos_sub_take(struct TalosSub *subscription,
                        uint32_t *out_payload_len);
 
 /**
+ * Event-driven receive: `0` polls once, [`TALOS_WAIT_FOREVER`] blocks, any other value
+ * waits up to that many milliseconds without the 1 ms polling floor of [`talos_sub_take`].
+ *
+ * On success `out_sample` owns the received chunk; read it with [`talos_sample_header`],
+ * [`talos_sample_meta`] and [`talos_sample_payload`], then release it with
+ * [`talos_sample_release`].
+ *
+ * # Safety
+ *
+ * `subscription` must be valid and `out_sample` writable.
+ */
+int32_t talos_sub_take_timeout(struct TalosSub *subscription,
+                               uint64_t timeout_ms,
+                               struct TalosSample **out_sample);
+
+/**
  * Returns a static human-readable description of an error code.
  */
 const char *talos_strerror(int32_t code);
+
+/**
+ * Returns the human-readable reason of the last failing call on this thread.
+ *
+ * The pointer stays valid until the next failing call on the same thread and is never
+ * `NULL`; an empty string means "no error recorded".
+ */
+const char *talos_last_error(void);
+
+/**
+ * Computes the FNV-1a 64-bit hash of a type name, matching `TALOS_MSG_*_TYPE_HASH`.
+ *
+ * Returns `0` when `name` is `NULL` or not valid UTF-8.
+ *
+ * # Safety
+ *
+ * `name` must be `NULL` or a NUL-terminated string.
+ */
+uint64_t talos_fnv1a64(const char *name);
 
 /**
  * Returns the ABI contract version so C callers can verify the library.

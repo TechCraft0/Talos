@@ -195,6 +195,21 @@ pub enum ErrorCode {
     Internal = 7,
 }
 
+/// Quality-of-service preset selected by C/C++ callers when creating a port.
+///
+/// The numeric values are part of the C ABI; new presets may only be appended.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TalosQos {
+    /// Latest-sample-wins sensor stream; slow consumers drop frames.
+    #[default]
+    Sensor = 0,
+    /// Latched state retained so late joiners can read it immediately.
+    State = 1,
+    /// Reliable queue semantics; no silent overflow.
+    Command = 2,
+}
+
 /// Tag for [`ParamValue`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -384,6 +399,11 @@ impl Default for ControlCommand {
     }
 }
 
+impl TypeHash for ControlCommand {
+    const TYPE_NAME: &'static str = "talos.abi.ControlCommand";
+    const TYPE_HASH: u64 = type_hash("talos.abi.ControlCommand");
+}
+
 impl fmt::Debug for ParamValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
@@ -532,6 +552,7 @@ const _: () = {
     assert!(size_of::<ParamKind>() == 1);
     assert!(size_of::<ControlOp>() == 1);
     assert!(size_of::<ErrorCode>() == 4);
+    assert!(size_of::<TalosQos>() == 4);
     assert!(META_HEADER_SIZE == 64);
     assert!(DYNAMIC_PAYLOAD_OFFSET == 128);
 };
@@ -639,5 +660,6 @@ mod tests {
         assert_eq!(size_of::<ParamKind>(), 1);
         assert_eq!(size_of::<ControlOp>(), 1);
         assert_eq!(size_of::<ErrorCode>(), 4);
+        assert_eq!(size_of::<TalosQos>(), 4);
     }
 }

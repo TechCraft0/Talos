@@ -11,9 +11,20 @@ static_assert(std::is_move_constructible_v<talos::Sample>);
 static_assert(!std::is_copy_constructible_v<talos::Sample>);
 static_assert(std::is_move_constructible_v<talos::Publisher>);
 static_assert(!std::is_copy_constructible_v<talos::Publisher>);
+static_assert(std::is_move_constructible_v<talos::FixedPublisher<TalosMsgHeader>>);
+static_assert(std::is_move_constructible_v<talos::FixedSubscriber<TalosMsgHeader>>);
+static_assert(static_cast<int32_t>(talos::Qos::Command) == TalosQos_Command);
 
-void talos_cpp_header_probe(talos::Node &node, talos::Sample &sample) {
+void talos_cpp_header_probe(talos::Node &node, talos::Sample &sample,
+                            talos::FixedSubscriber<TalosDetection2DArray> &detections) {
     std::span<const std::byte> payload = sample.payload();
     (void)payload;
     (void)node.state();
+    const TalosImage *meta = sample.meta<TalosImage>();
+    (void)meta;
+    talos::Sample message = detections.take(0);
+    if (message.valid()) {
+        const TalosDetection2DArray *array = message.data<TalosDetection2DArray>();
+        (void)array;
+    }
 }

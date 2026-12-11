@@ -30,12 +30,13 @@ struct NodeProcess {
 
 impl NodeProcess {
     fn new(plan: NodePlan) -> Self {
+        let started_at = Instant::now();
         Self {
+            next_start: started_at + plan.startup_delay,
             plan,
             child: None,
-            next_start: Instant::now(),
             restarts: 0,
-            started_at: Instant::now(),
+            started_at,
             done: false,
         }
     }

@@ -12,7 +12,9 @@
 use core::fmt;
 use core::mem::{size_of, MaybeUninit};
 use core::slice;
+use std::time::{Duration, Instant};
 
+use iceoryx2::port::listener::Listener;
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::port::subscriber::Subscriber;
 use iceoryx2::prelude::*;
@@ -63,6 +65,32 @@ impl TypeDetails {
             TypeVariant::Dynamic,
             BYTE_PAYLOAD_TYPE_NAME,
             1,
+            payload_alignment,
+        )
+        .map_err(|error| Error::Ipc(format!("{error:?}")))?;
+        let user_header = TypeDetail::__internal_new_from_parts(
+            TypeVariant::FixedSize,
+            EMPTY_USER_HEADER_TYPE_NAME,
+            0,
+            1,
+        )
+        .map_err(|error| Error::Ipc(format!("{error:?}")))?;
+        Ok(Self {
+            payload,
+            user_header,
+        })
+    }
+
+    /// Builds the details of a fixed-size byte topic with an explicit payload size.
+    ///
+    /// `type_name` must be the stable Talos type name of the message (`T::TYPE_NAME` for
+    /// `Publisher<T>`), because iceoryx2 verifies payload type names when a typed Rust port
+    /// opens a topic created through the FFI.
+    pub fn fixed(type_name: &str, payload_size: usize, payload_alignment: usize) -> Result<Self> {
+        let payload = TypeDetail::__internal_new_from_parts(
+            TypeVariant::FixedSize,
+            type_name,
+            payload_size,
             payload_alignment,
         )
         .map_err(|error| Error::Ipc(format!("{error:?}")))?;
@@ -203,6 +231,7 @@ fn talos_attributes(type_name: &str, type_hash: u64) -> Result<AttributeVerifier
 /// Type-agnostic subscriber that yields raw ABI bytes.
 pub struct ByteSubscriber {
     inner: Subscriber<ipc::Service, [CustomPayloadMarker], ()>,
+    listener: Listener<ipc::Service>,
     details: TypeDetails,
 }
 
@@ -229,10 +258,23 @@ impl ByteSubscriber {
         let inner = service
             .subscriber_builder()
             .buffer_size(qos_buffer_size(qos))
-            .history_request(0)
+            .history_request(qos_history_request(qos))
             .create()
             .map_err(|error| Error::Ipc(error.to_string()))?;
-        Ok(Self { inner, details })
+        let event = node
+            .service_builder(&crate::transport::event_name(topic)?)
+            .event()
+            .open_or_create()
+            .map_err(|error| Error::Ipc(error.to_string()))?;
+        let listener = event
+            .listener_builder()
+            .create()
+            .map_err(|error| Error::Ipc(error.to_string()))?;
+        Ok(Self {
+            inner,
+            listener,
+            details,
+        })
     }
 
     /// Receives the next sample without blocking.
@@ -249,16 +291,53 @@ impl ByteSubscriber {
 
     /// Blocks (with short sleeps) until one sample arrives or `timeout_ms` elapses.
     pub fn take(&self, timeout_ms: u32) -> Result<Option<RawSample>> {
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        self.take_timeout(timeout_ms as u64)
+    }
+
+    /// Event-driven receive: `0` polls once, `u64::MAX` blocks forever, any other value waits
+    /// up to that many milliseconds without the 1 ms polling floor of [`Self::take`].
+    pub fn take_timeout(&self, timeout_ms: u64) -> Result<Option<RawSample>> {
+        if let Some(sample) = self.receive()? {
+            return Ok(Some(sample));
+        }
+        if timeout_ms == 0 {
+            return Ok(None);
+        }
+        if timeout_ms == u64::MAX {
+            loop {
+                self.wait(Duration::MAX)?;
+                if let Some(sample) = self.receive()? {
+                    return Ok(Some(sample));
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            self.wait(remaining)?;
             if let Some(sample) = self.receive()? {
                 return Ok(Some(sample));
             }
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        if timeout == Duration::MAX {
+            self.listener
+                .blocking_wait(|_| {})
+                .map(|_| ())
+                .map_err(|error| Error::Ipc(error.to_string()))
+        } else {
+            self.listener
+                .timed_wait(|_| {}, timeout)
+                .map(|_| ())
+                .map_err(|error| Error::Ipc(error.to_string()))
         }
     }
 
@@ -308,6 +387,21 @@ impl RawSample {
         }
     }
 
+    /// Read-only 64-byte metadata block at offset 64 of a dynamic sample.
+    ///
+    /// Fixed-size (track A) messages carry their fields right after [`MsgHeader`] instead of
+    /// a metadata block, so they return `None`.
+    pub fn meta(&self) -> Option<&[u8]> {
+        if !self.dynamic {
+            return None;
+        }
+        let bytes = self.bytes();
+        if bytes.len() < DYNAMIC_PAYLOAD_OFFSET {
+            return None;
+        }
+        Some(&bytes[MSG_HEADER_SIZE..DYNAMIC_PAYLOAD_OFFSET])
+    }
+
     /// Returns true when the topic uses the dynamic `[u8]` layout.
     pub fn is_dynamic(&self) -> bool {
         self.dynamic
@@ -331,6 +425,7 @@ pub struct BytePublisher {
     notifier: iceoryx2::port::notifier::Notifier<ipc::Service>,
     node_id: u32,
     type_hash: u64,
+    max_payload: usize,
     seq: core::cell::Cell<u64>,
 }
 
@@ -400,15 +495,19 @@ impl BytePublisher {
             notifier,
             node_id,
             type_hash,
+            max_payload: max_payload_bytes(),
             seq: core::cell::Cell::new(0),
         })
     }
 
     /// Loans `payload_len` writable payload bytes plus the 128-byte Talos prefix.
     ///
-    /// The returned loan has already been stamped with a fresh [`MsgHeader`]; callers only
-    /// write the 64-byte metadata block (offset 64) and the payload (offset 128).
+    /// The returned loan already carries the header fields except `timestamp_ns`; the
+    /// timestamp is stamped by [`Self::commit`] after the caller finished writing.
     pub fn loan(&self, payload_len: usize) -> Result<ByteLoan<'_>> {
+        if self.max_payload != 0 && payload_len > self.max_payload {
+            return Err(Error::PayloadTooLarge(payload_len));
+        }
         let total = DYNAMIC_PAYLOAD_OFFSET
             .checked_add(payload_len)
             .ok_or(Error::PayloadTooLarge(payload_len))?;
@@ -427,14 +526,20 @@ impl BytePublisher {
             _publisher: core::marker::PhantomData,
         };
         let header = loan.header_mut();
-        *header = MsgHeader::new(self.type_hash, seq, monotonic_ns());
+        *header = MsgHeader::new(self.type_hash, seq, 0);
         header.payload_len = payload_len as u32;
         header.pub_node_id = self.node_id;
         Ok(loan)
     }
 
-    /// Publishes a previously loaned sample.
+    /// Publishes a previously loaned sample, stamping the commit timestamp.
     pub fn commit(&self, loan: ByteLoan<'_>) -> Result<()> {
+        self.commit_at(loan, monotonic_ns())
+    }
+
+    /// Publishes a previously loaned sample with an explicit timestamp.
+    pub fn commit_at(&self, mut loan: ByteLoan<'_>, timestamp_ns: u64) -> Result<()> {
+        loan.set_timestamp(timestamp_ns);
         loan.send()?;
         self.notifier
             .notify()
@@ -466,6 +571,13 @@ fn qos_buffer_size(qos: Qos) -> usize {
         Qos::Sensor => 1,
         Qos::State => 1,
         Qos::Command => 16,
+    }
+}
+
+fn qos_history_request(qos: Qos) -> usize {
+    match qos {
+        Qos::State => 1,
+        _ => 0,
     }
 }
 
@@ -514,6 +626,10 @@ impl ByteLoan<'_> {
         unsafe { &mut *self.base.cast::<MsgHeader>() }
     }
 
+    fn set_timestamp(&mut self, timestamp_ns: u64) {
+        self.header_mut().timestamp_ns = timestamp_ns;
+    }
+
     fn send(mut self) -> Result<()> {
         let sample = self
             .sample
@@ -534,6 +650,225 @@ impl ByteLoan<'_> {
 /// Sanity check used by tests and the FFI layer: a Talos header is always 64 bytes.
 pub const fn header_size() -> usize {
     size_of::<MsgHeader>()
+}
+
+/// Per-message shared-memory cap derived from `TALOS_MAX_SHM_MB` (`0` means unlimited).
+///
+/// iceoryx2 0.10 has no data-segment size knob, so the deployment budget configured in
+/// `profile.toml` `[resources]` is enforced as an upper bound on a single loan instead.
+fn max_payload_bytes() -> usize {
+    match std::env::var("TALOS_MAX_SHM_MB") {
+        Ok(text) => text
+            .trim()
+            .parse::<u64>()
+            .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Type-agnostic publisher over a fixed-size (track A) topic.
+///
+/// One loan is exactly `payload_size` bytes (`MsgHeader` + fields), byte-for-byte identical
+/// to the chunk produced by [`crate::transport::Publisher<T>`]; no metadata block exists.
+pub struct FixedPublisher {
+    inner: Box<Publisher<ipc::Service, [CustomPayloadMarker], CustomHeaderMarker>>,
+    notifier: iceoryx2::port::notifier::Notifier<ipc::Service>,
+    node_id: u32,
+    type_hash: u64,
+    payload_size: usize,
+    seq: core::cell::Cell<u64>,
+}
+
+impl FixedPublisher {
+    /// Opens an existing fixed-size topic or creates it with the given Talos attributes.
+    pub fn open_or_create(
+        node: &iceoryx2::node::Node<ipc::Service>,
+        topic: &str,
+        type_name: &str,
+        type_hash: u64,
+        qos: Qos,
+        payload_size: usize,
+        node_id: u32,
+    ) -> Result<Self> {
+        if payload_size < MSG_HEADER_SIZE || !payload_size.is_multiple_of(MSG_HEADER_SIZE) {
+            return Err(Error::Misaligned(payload_size));
+        }
+        let max_payload = max_payload_bytes();
+        if max_payload != 0 && payload_size > max_payload {
+            return Err(Error::PayloadTooLarge(payload_size));
+        }
+        let details = match find_type_details(node, topic)? {
+            Some(details) => {
+                if details.is_dynamic() {
+                    return Err(Error::Ipc(format!(
+                        "topic {topic:?} is dynamic and cannot be published as a fixed message"
+                    )));
+                }
+                if details.payload_size() != payload_size {
+                    return Err(Error::Ipc(format!(
+                        "topic {topic:?} carries {} bytes but the publisher declares {payload_size}",
+                        details.payload_size()
+                    )));
+                }
+                details
+            }
+            None => TypeDetails::fixed(type_name, payload_size, MSG_HEADER_SIZE)?,
+        };
+        let name = ServiceName::new(topic).map_err(|_| Error::InvalidName(topic.to_owned()))?;
+        let (payload, user_header) = details.rebuild()?;
+        let alignment = Alignment::new(details.payload_alignment()).unwrap_or(Alignment::ALIGN_64);
+        // SAFETY: `details` was read from the registry of this exact topic (or built from the
+        // caller's stable type name), so payload type details and alignment are exact;
+        // skipping the type-definition verification is the documented escape hatch.
+        let service = unsafe {
+            node.service_builder(&name)
+                .publish_subscribe::<[CustomPayloadMarker]>()
+                .user_header::<CustomHeaderMarker>()
+                .payload_alignment(alignment)
+                .history_size(qos_history_size(qos))
+                .subscriber_max_buffer_size(qos_buffer_size(qos))
+                .enable_safe_overflow(!matches!(qos, Qos::Command))
+                .__internal_set_payload_type_details(&payload)
+                .__internal_set_user_header_type_details(&user_header)
+                .__internal_skip_type_definition_verification()
+                .open_or_create_with_attributes(&talos_attributes(type_name, type_hash)?)
+        }
+        .map_err(|error| Error::Ipc(error.to_string()))?;
+        let inner = service
+            .publisher_builder()
+            .allocation_strategy(AllocationStrategy::Static)
+            .create()
+            .map_err(|error| Error::Ipc(error.to_string()))?;
+        let event = node
+            .service_builder(&crate::transport::event_name(topic)?)
+            .event()
+            .open_or_create()
+            .map_err(|error| Error::Ipc(error.to_string()))?;
+        let notifier = event
+            .notifier_builder()
+            .create()
+            .map_err(|error| Error::Ipc(error.to_string()))?;
+        Ok(Self {
+            inner: Box::new(inner),
+            notifier,
+            node_id,
+            type_hash,
+            payload_size,
+            seq: core::cell::Cell::new(0),
+        })
+    }
+
+    /// Loans the whole fixed-size message; the caller writes every byte.
+    ///
+    /// The header is pre-stamped with a fresh sequence number, the type hash and the node
+    /// id, but `timestamp_ns` stays zero until [`Self::commit`].
+    pub fn loan(&self) -> Result<FixedLoan<'_>> {
+        // SAFETY: fixed-payload services loan exactly one element (`payload_size` bytes).
+        let mut sample = unsafe { self.inner.loan_custom_payload(1) }
+            .map_err(|error| Error::Ipc(error.to_string()))?;
+        let base = sample.payload_mut().as_mut_ptr().cast::<u8>();
+        let seq = self.seq.get();
+        self.seq.set(seq.wrapping_add(1));
+        let mut loan = FixedLoan {
+            sample: Some(sample),
+            base,
+            size: self.payload_size,
+            seq,
+            _publisher: core::marker::PhantomData,
+        };
+        let size = self.payload_size;
+        let header = loan.header_mut();
+        *header = MsgHeader::new(self.type_hash, seq, 0);
+        header.payload_len = (size - MSG_HEADER_SIZE) as u32;
+        header.pub_node_id = self.node_id;
+        Ok(loan)
+    }
+
+    /// Publishes a previously loaned fixed-size sample, stamping the commit timestamp.
+    pub fn commit(&self, loan: FixedLoan<'_>) -> Result<()> {
+        self.commit_at(loan, monotonic_ns())
+    }
+
+    /// Publishes a previously loaned fixed-size sample with an explicit timestamp.
+    pub fn commit_at(&self, mut loan: FixedLoan<'_>, timestamp_ns: u64) -> Result<()> {
+        // A caller that initialized the whole struct with `T{}` also reset the header, so
+        // every header field is re-stamped here instead of trusting the loan.
+        let size = self.payload_size;
+        let seq = loan.seq;
+        let header = loan.header_mut();
+        *header = MsgHeader::new(self.type_hash, seq, timestamp_ns);
+        header.payload_len = (size - MSG_HEADER_SIZE) as u32;
+        header.pub_node_id = self.node_id;
+        loan.send()?;
+        self.notifier
+            .notify()
+            .map(|_| ())
+            .map_err(|error| Error::Ipc(error.to_string()))
+    }
+
+    /// Size in bytes of one fixed-size message.
+    pub fn payload_size(&self) -> usize {
+        self.payload_size
+    }
+}
+
+/// A loaned fixed-size chunk: the complete `T` including its [`MsgHeader`].
+pub struct FixedLoan<'a> {
+    sample: Option<
+        SampleMutUninit<ipc::Service, [MaybeUninit<CustomPayloadMarker>], CustomHeaderMarker>,
+    >,
+    base: *mut u8,
+    size: usize,
+    seq: u64,
+    _publisher: core::marker::PhantomData<&'a FixedPublisher>,
+}
+
+impl FixedLoan<'_> {
+    /// Full message bytes, read-only.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the chunk is owned by this loan and `base` remains valid until the loan is
+        // committed or dropped.
+        unsafe { slice::from_raw_parts(self.base, self.size) }
+    }
+
+    /// Full message bytes, writable.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the loan grants exclusive access to its chunk.
+        unsafe { slice::from_raw_parts_mut(self.base, self.size) }
+    }
+
+    /// Size in bytes of the whole message.
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    /// Returns true when the loan carries no bytes (never the case for valid loans).
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    fn header_mut(&mut self) -> &mut MsgHeader {
+        // SAFETY: the chunk is 64-byte aligned shared memory and at least 64 bytes long;
+        // `MsgHeader` has no invalid bit patterns.
+        unsafe { &mut *self.base.cast::<MsgHeader>() }
+    }
+
+    fn send(mut self) -> Result<()> {
+        let sample = self
+            .sample
+            .take()
+            .ok_or_else(|| Error::Ipc("fixed loan already consumed".to_owned()))?;
+        // SAFETY: the loan was obtained from `loan_custom_payload(1)`; every byte of the chunk
+        // is a valid `CustomPayloadMarker`.
+        unsafe {
+            sample
+                .assume_init()
+                .send()
+                .map(|_| ())
+                .map_err(|error| Error::Ipc(error.to_string()))
+        }
+    }
 }
 
 /// Returns the magic expected in a valid [`MsgHeader`].

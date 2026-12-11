@@ -7,14 +7,13 @@ no bytes are copied when borrowing a loan or a received sample.
 import ctypes
 import os
 
-OK = 0
-INVALID_ARGUMENT = 1
-NOT_FOUND = 2
-NO_MEMORY = 3
-TIMEOUT = 4
-UNSUPPORTED = 5
-BUSY = 6
-INTERNAL = 7
+(OK, INVALID_ARGUMENT, NOT_FOUND, NO_MEMORY, TIMEOUT, UNSUPPORTED, BUSY, INTERNAL) = range(8)
+
+# Quality-of-service presets (mirrors `TalosQos`).
+QOS_SENSOR = 0
+QOS_STATE = 1
+QOS_COMMAND = 2
+WAIT_FOREVER = 0xFFFFFFFFFFFFFFFF
 
 _lib = ctypes.CDLL(os.environ.get("TALOS_FFI_LIB", "libtalos_ffi.so"))
 
@@ -36,7 +35,7 @@ _lib.talos_node_set_param_f64.argtypes = [_void_p, ctypes.c_char_p, _f64]
 _lib.talos_node_get_param_i64.argtypes = [_void_p, ctypes.c_char_p, ctypes.POINTER(_i64)]
 _lib.talos_node_get_param_f64.argtypes = [_void_p, ctypes.c_char_p, ctypes.POINTER(_f64)]
 _lib.talos_pub_create.restype = _void_p
-_lib.talos_pub_create.argtypes = [_void_p, ctypes.c_char_p, ctypes.c_char_p, _u64]
+_lib.talos_pub_create.argtypes = [_void_p, ctypes.c_char_p, ctypes.c_char_p, _u64, ctypes.c_int32]
 _lib.talos_pub_destroy.argtypes = [_void_p]
 _lib.talos_pub_loan_bytes.restype = ctypes.c_int32
 _lib.talos_pub_loan_bytes.argtypes = [_void_p, _u32, ctypes.POINTER(_void_p), ctypes.POINTER(_void_p)]
@@ -53,7 +52,7 @@ _lib.talos_sample_payload_len.argtypes = [_void_p]
 _lib.talos_sample_release.restype = ctypes.c_int32
 _lib.talos_sample_release.argtypes = [_void_p]
 _lib.talos_sub_create.restype = _void_p
-_lib.talos_sub_create.argtypes = [_void_p, ctypes.c_char_p]
+_lib.talos_sub_create.argtypes = [_void_p, ctypes.c_char_p, ctypes.c_int32]
 _lib.talos_sub_destroy.argtypes = [_void_p]
 _lib.talos_sub_take.restype = ctypes.c_int32
 _lib.talos_sub_take.argtypes = [
@@ -64,13 +63,22 @@ _lib.talos_sub_take.argtypes = [
     ctypes.POINTER(_void_p),
     ctypes.POINTER(_u32),
 ]
+_lib.talos_sub_take_timeout.restype = ctypes.c_int32
+_lib.talos_sub_take_timeout.argtypes = [_void_p, _u64, ctypes.POINTER(_void_p)]
+_lib.talos_last_error.restype = ctypes.c_char_p
+_lib.talos_fnv1a64.restype = _u64
+_lib.talos_fnv1a64.argtypes = [ctypes.c_char_p]
 _lib.talos_strerror.restype = ctypes.c_char_p
 _lib.talos_strerror.argtypes = [ctypes.c_int32]
 
 
 def _check(code):
     if code != OK:
-        raise RuntimeError(_lib.talos_strerror(code).decode())
+        message = _lib.talos_strerror(code).decode()
+        detail = _lib.talos_last_error().decode()
+        if detail:
+            message += ": " + detail
+        raise RuntimeError(message)
 
 
 def _view(address, size):
@@ -152,9 +160,9 @@ class Node:
 
 
 class Publisher:
-    def __init__(self, node, topic, type_name, type_hash):
+    def __init__(self, node, topic, type_name, type_hash, qos=QOS_SENSOR):
         self._handle = _lib.talos_pub_create(
-            node._handle, topic.encode(), type_name.encode(), type_hash
+            node._handle, topic.encode(), type_name.encode(), type_hash, qos
         )
         if not self._handle:
             raise RuntimeError("talos_pub_create failed: " + topic)
@@ -177,11 +185,11 @@ class Publisher:
 
 
 class Subscriber:
-    def __init__(self, node, topic, retries=250):
+    def __init__(self, node, topic, retries=250, qos=QOS_SENSOR):
         import time
         self._handle = None
         for _ in range(retries):
-            self._handle = _lib.talos_sub_create(node._handle, topic.encode())
+            self._handle = _lib.talos_sub_create(node._handle, topic.encode(), qos)
             if self._handle:
                 return
             time.sleep(0.02)
@@ -194,20 +202,14 @@ class Subscriber:
         if self._handle:
             _lib.talos_sub_destroy(self._handle)
             self._handle = None
-    def take(self, timeout_ms=1000):
+    def take_timeout(self, timeout_ms=WAIT_FOREVER):
         sample = _void_p()
-        header = _void_p()
-        payload = _void_p()
-        length = _u32()
-        code = _lib.talos_sub_take(
-            self._handle,
-            timeout_ms,
-            ctypes.byref(sample),
-            ctypes.byref(header),
-            ctypes.byref(payload),
-            ctypes.byref(length),
-        )
+        code = _lib.talos_sub_take_timeout(self._handle, timeout_ms, ctypes.byref(sample))
         if code == TIMEOUT:
             return None
         _check(code)
-        return Sample(sample.value, payload.value, length.value)
+        payload = _lib.talos_sample_payload(sample)
+        length = _lib.talos_sample_payload_len(sample)
+        return Sample(sample.value, payload, length)
+    def take(self, timeout_ms=1000):
+        return self.take_timeout(timeout_ms)

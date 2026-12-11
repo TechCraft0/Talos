@@ -335,9 +335,36 @@ pub fn encode_sample(bytes: &[u8], encoder: &dyn FrameEncoder) -> Option<Vec<u8>
             let detections: &[Detection2D] = &array.detections[..count];
             foxglove::image_annotations(&header, detections)
         }
-        _ => return None,
+        _ => {
+            warn_unknown_type(header.type_hash);
+            return None;
+        }
     };
     serde_json::to_vec(&value).ok()
+}
+
+/// Emits at most one warning per unknown `type_hash` every five seconds.
+fn warn_unknown_type(type_hash: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const WINDOW_NS: u64 = 5_000_000_000;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+    static LAST_AT_NS: AtomicU64 = AtomicU64::new(0);
+
+    let now_ns = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+    let last_at = LAST_AT_NS.load(Ordering::Relaxed);
+    if LAST_HASH.load(Ordering::Relaxed) == type_hash && now_ns.saturating_sub(last_at) < WINDOW_NS
+    {
+        return;
+    }
+    LAST_HASH.store(type_hash, Ordering::Relaxed);
+    LAST_AT_NS.store(now_ns, Ordering::Relaxed);
+    eprintln!(
+        "talos-bridge: dropping sample with unknown type_hash {type_hash:#018x} \
+         (warnings are rate-limited)"
+    );
 }
 
 fn guess_format(payload: &[u8]) -> &'static str {

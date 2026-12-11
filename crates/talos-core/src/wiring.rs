@@ -82,6 +82,9 @@ impl RemapTable {
     }
 
     /// Resolves a logical port name, falling back to the logical name itself.
+    ///
+    /// Both the raw key (`TALOS_REMAP_/image`) and the shell-friendly normalized key
+    /// (`TALOS_REMAP__image`, with `/`, `-` and `.` replaced by `_`) are accepted.
     pub fn resolve<'a>(&'a self, logical: &'a str) -> &'a str {
         for entry in &self.entries[..self.len] {
             if entry.key_len as usize == logical.len()
@@ -91,6 +94,23 @@ impl RemapTable {
                 return unsafe {
                     core::str::from_utf8_unchecked(&entry.value[..entry.value_len as usize])
                 };
+            }
+        }
+        if let Some(normalized) = NormalizedKey::new(logical) {
+            let wanted = &normalized.bytes[..normalized.len];
+            for entry in &self.entries[..self.len] {
+                let stored = &entry.key[..entry.key_len as usize];
+                if stored.len() == wanted.len()
+                    && stored
+                        .iter()
+                        .zip(wanted.iter())
+                        .all(|(stored, wanted)| normalize_byte(*stored) == *wanted)
+                {
+                    // SAFETY: entries are only inserted from valid UTF-8 `&str` values.
+                    return unsafe {
+                        core::str::from_utf8_unchecked(&entry.value[..entry.value_len as usize])
+                    };
+                }
             }
         }
         logical
@@ -104,6 +124,36 @@ impl RemapTable {
     /// Returns true when no remapping is configured.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+/// Shell-friendly form of one remap key (`/cam-front.img` -> `_cam_front_img`).
+struct NormalizedKey {
+    bytes: [u8; REMAP_KEY_LEN],
+    len: usize,
+}
+
+impl NormalizedKey {
+    fn new(text: &str) -> Option<Self> {
+        let source = text.as_bytes();
+        if source.len() > REMAP_KEY_LEN {
+            return None;
+        }
+        let mut bytes = [0u8; REMAP_KEY_LEN];
+        for (index, byte) in source.iter().enumerate() {
+            bytes[index] = normalize_byte(*byte);
+        }
+        Some(Self {
+            bytes,
+            len: source.len(),
+        })
+    }
+}
+
+fn normalize_byte(byte: u8) -> u8 {
+    match byte {
+        b'/' | b'-' | b'.' => b'_',
+        other => other,
     }
 }
 
@@ -218,6 +268,16 @@ mod tests {
         assert_eq!(table.resolve("other"), "other");
         table.insert("image_in", "/cam_rear/image");
         assert_eq!(table.resolve("image_in"), "/cam_rear/image");
+    }
+
+    #[test]
+    fn remap_resolves_normalized_shell_keys() {
+        let mut table = RemapTable::default();
+        table.insert("_image", "/cam_front/image");
+        assert_eq!(table.resolve("/image"), "/cam_front/image");
+        assert_eq!(table.resolve("-image"), "/cam_front/image");
+        assert_eq!(table.resolve(".image"), "/cam_front/image");
+        assert_eq!(table.resolve("/other"), "/other");
     }
 
     #[test]

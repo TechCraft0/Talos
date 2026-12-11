@@ -20,7 +20,8 @@ use iceoryx2::service::attribute::{AttributeKey, AttributeValue, AttributeVerifi
 use iceoryx2::service::ipc;
 
 use talos_abi::{
-    DynamicMsg, FixedMsg, MsgHeader, DYNAMIC_PAYLOAD_OFFSET, META_HEADER_SIZE, MSG_HEADER_SIZE,
+    DynamicMsg, FixedMsg, MsgHeader, TypeHash, DYNAMIC_PAYLOAD_OFFSET, META_HEADER_SIZE,
+    MSG_HEADER_SIZE,
 };
 
 use crate::error::{Error, Result};
@@ -38,9 +39,11 @@ impl<T: fmt::Debug> fmt::Debug for Wire<T> {
 
 // SAFETY: `Wire<T>` is `#[repr(transparent)]` over a self-contained `T` that the Talos ABI
 // requires to be `#[repr(C)]` with no pointers, references or handles.
-unsafe impl<T: 'static> ZeroCopySend for Wire<T> {
+unsafe impl<T: TypeHash + 'static> ZeroCopySend for Wire<T> {
     unsafe fn type_name() -> &'static str {
-        core::any::type_name::<T>()
+        // Fixed topics identify their payload by the stable Talos type name so that
+        // FFI-created topics (`talos_pub_create_fixed`) and Rust ports agree byte-for-byte.
+        T::TYPE_NAME
     }
 }
 
