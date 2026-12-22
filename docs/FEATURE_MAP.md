@@ -12,17 +12,18 @@ Agent 改完代码后，应逐项对照本表自检，而不是只说“已实�
 | `talos hz <topic> [--latency]` | 按固定周期输出实测频率（及延迟分位数），无 panic；不存在的 topic 返回非零并提示 `is not active` | `integration.rs`：`hz_reports_rate_for_active_topic`、`hz_rejects_unknown_topic` |
 | `talos top [--duration]` | 输出各节点 state、WaitSet 周期开销、RSS 表 | `integration.rs`：`top_prints_header_and_exits` |
 | `talos ctl <node> <action> [value]` | 返回控制响应；指令往返 P99 < 2 ms | `talos-core/tests/control_plane.rs`；bench 第 4 项 |
-| `talos record <topics> -o <file>` | 生成 MCAP 文件，进程按时退出 | `integration.rs`：`mcap_record_play_roundtrip_preserves_raw_slices` |
-| `talos play <file>` | 订阅端收到的 seq 与录制内容逐条一致 | 同上 |
-| `talos-bench --quick` | 五张验收表全部 PASS | `scripts/gate.sh` 最后一步 |
+| `talos record --topic <topics> -o <file> [--compress zstd] [--attach <cfg>]` | 生成 MCAP 文件（含 `talos.recording` 自包含 metadata、可选 Zstd Chunk 压缩与配置附件），进程按时退出 | `integration.rs`：`mcap_record_play_roundtrip_preserves_raw_slices`、`mcap_zstd_record_embeds_metadata_and_replays_losslessly` |
+| `talos play <file>` | 基于只读 `mmap` 回放，订阅端收到的 seq 与录制内容逐条一致 | 同上 |
+| `talos-bench --quick` | 五张验收表全部 PASS，任一红线 FAIL 返回非零退出码 | `scripts/gate.sh` 最后一步 |
 
 ## 跨语言与旁路
 
 | 能力 | 成功信号 | 自动化覆盖 |
 | :--- | :--- | :--- |
-| C11 / C++20 头文件 | `-Wall -Wextra -Werror` 编译零告警 | `scripts/check_headers.sh` |
-| C++ / Python 零拷贝收发 | 示例可编译并完成一次收发 | `talos-ffi/tests/cross_language.rs` |
-| `talos-bridge` 慢消费者隔离 | 慢客户端断网/卡顿不影响上游发布周期 | `talos-bridge/tests/isolation.rs` |
+| C11 / C++20 头文件 | `-Wall -Wextra -Werror` 编译零告警（含 `Twist`/`ControlCmd`/`CompressedImage`/`PayloadCodec`） | `scripts/check_headers.sh` |
+| C++ / Python 零拷贝收发 | 示例可编译并完成 1080p 双向零拷贝收发（兼容 Cargo ≥ 1.100） | `talos-ffi/tests/cross_language.rs` |
+| 独立 SDK 打包 | 生成可重定位 `dist/talos-sdk/`（含 `TalosConfig.cmake`） | `scripts/package_sdk.sh` |
+| `talos-bridge` Foxglove WS v1 与慢消费者隔离 | 完成 `foxglove.websocket.v1` 协商、`serverInfo`/`advertise`/`subscribe`/`unsubscribe` 及 13B 二进制帧头；慢客户端断网/卡顿不影响上游 | `talos-bridge/tests/isolation.rs` |
 | 热路径零附加分配 | 10,000 帧 `alloc_count` 仅等于 iceoryx2 chunk handle 数 | `talos-core/tests/zero_alloc.rs` |
 
 ## 验收证据要求
