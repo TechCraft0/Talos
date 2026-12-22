@@ -270,18 +270,21 @@ fn run_publisher_role(case: &str, topic: &str, count: u64, hz: f64) -> Result<()
     } else {
         Duration::from_millis(1)
     };
+    let warmup = (count / 10).min(10);
     let mut intervals = Vec::with_capacity(count as usize);
-    let mut next = Instant::now();
     let mut last_send: Option<Instant> = None;
     match case {
         "imu" => {
             let mut publisher =
                 Publisher::<Imu>::create(node, topic, Qos::Sensor, context.node_id())?;
             let message = Imu::new(MsgHeader::default(), [0.1, 0.2, 9.8], [0.0; 3]);
-            for _ in 0..count {
+            let mut next = Instant::now();
+            for index in 0..count {
                 let started = Instant::now();
-                if let Some(previous) = last_send {
-                    intervals.push(started.duration_since(previous).as_micros() as u64);
+                if index >= warmup {
+                    if let Some(previous) = last_send {
+                        intervals.push(started.duration_since(previous).as_micros() as u64);
+                    }
                 }
                 last_send = Some(started);
                 publisher.send(&message)?;
@@ -305,10 +308,13 @@ fn run_publisher_role(case: &str, topic: &str, count: u64, hz: f64) -> Result<()
                     track_id: index as u32,
                 };
             }
-            for _ in 0..count {
+            let mut next = Instant::now();
+            for index in 0..count {
                 let started = Instant::now();
-                if let Some(previous) = last_send {
-                    intervals.push(started.duration_since(previous).as_micros() as u64);
+                if index >= warmup {
+                    if let Some(previous) = last_send {
+                        intervals.push(started.duration_since(previous).as_micros() as u64);
+                    }
                 }
                 last_send = Some(started);
                 publisher.send(&message)?;
@@ -326,10 +332,13 @@ fn run_publisher_role(case: &str, topic: &str, count: u64, hz: f64) -> Result<()
             let metadata = Image::new(width, height, width * 3, PixelFormat::Rgb8);
             let mut publisher =
                 DynamicPublisher::<Image>::create(node, topic, Qos::Sensor, context.node_id())?;
-            for _ in 0..count {
+            let mut next = Instant::now();
+            for index in 0..count {
                 let started = Instant::now();
-                if let Some(previous) = last_send {
-                    intervals.push(started.duration_since(previous).as_micros() as u64);
+                if index >= warmup {
+                    if let Some(previous) = last_send {
+                        intervals.push(started.duration_since(previous).as_micros() as u64);
+                    }
                 }
                 last_send = Some(started);
                 publisher.send(&metadata, &payload)?;
@@ -346,10 +355,13 @@ fn run_publisher_role(case: &str, topic: &str, count: u64, hz: f64) -> Result<()
                 Qos::Sensor,
                 context.node_id(),
             )?;
-            for _ in 0..count {
+            let mut next = Instant::now();
+            for index in 0..count {
                 let started = Instant::now();
-                if let Some(previous) = last_send {
-                    intervals.push(started.duration_since(previous).as_micros() as u64);
+                if index >= warmup {
+                    if let Some(previous) = last_send {
+                        intervals.push(started.duration_since(previous).as_micros() as u64);
+                    }
                 }
                 last_send = Some(started);
                 publisher.send(&metadata, &payload)?;
@@ -385,8 +397,8 @@ fn precise_wait(deadline: Instant) {
         return;
     }
     let remaining = deadline - now;
-    if remaining > Duration::from_millis(1) {
-        thread::sleep(remaining - Duration::from_millis(1));
+    if remaining > Duration::from_millis(2) {
+        thread::sleep(remaining - Duration::from_millis(2));
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -408,8 +420,10 @@ fn run_control_node_role(name: &str) -> Result<()> {
     let mut state = NodeState::Running;
     println!("READY");
     loop {
-        let _ = server.poll(|command| apply_command(command, &mut state, &mut params))?;
-        thread::sleep(Duration::from_millis(1));
+        let handled = server.poll(|command| apply_command(command, &mut state, &mut params))?;
+        if handled == 0 {
+            let _ = server.wait(Duration::from_millis(50))?;
+        }
     }
 }
 
@@ -643,17 +657,35 @@ fn measure_workers(
         ]);
         command
     })?;
+    let init_lock = Arc::new(std::sync::Mutex::new(()));
+    let ready_barrier = Arc::new(std::sync::Barrier::new(workers));
     let mut handles = Vec::new();
     for index in 0..workers {
         let worker_topic = topic.clone();
+        let init_lock = init_lock.clone();
+        let ready_barrier = ready_barrier.clone();
         handles.push(thread::spawn(move || -> Result<(Vec<u64>, u64)> {
-            let context = Context::create(&format!("bench-fan-{index}-{}", std::process::id()))?;
-            let subscriber = open_subscriber(&context, &worker_topic, Duration::from_secs(3))?;
+            // Serialize iceoryx2 node/port creation across threads to avoid process-wide
+            // `umask` races in iceoryx2-bb-posix, then align all workers before measuring.
+            let (context, subscriber) = {
+                let _guard = init_lock.lock().expect("init lock poisoned");
+                let context =
+                    Context::create(&format!("bench-fan-{index}-{}", std::process::id()))?;
+                let subscriber = open_subscriber(&context, &worker_topic, Duration::from_secs(3))?;
+                (context, subscriber)
+            };
+            ready_barrier.wait();
+            let _keep_context = context;
             let deadline = Instant::now() + Duration::from_secs(15);
             let mut latencies = Vec::with_capacity(per_sub);
             let mut warmed = 0;
             while latencies.len() < per_sub && Instant::now() < deadline {
-                match subscriber.receive()? {
+                let sample = if slow_poll {
+                    subscriber.take_timeout(100)?
+                } else {
+                    subscriber.receive()?
+                };
+                match sample {
                     Some(sample) => {
                         if warmed < 20 {
                             warmed += 1;
@@ -663,13 +695,8 @@ fn measure_workers(
                             latencies.push(now_ns().saturating_sub(header.timestamp_ns) / 1000);
                         }
                     }
-                    None => {
-                        if slow_poll {
-                            thread::sleep(Duration::from_micros(50));
-                        } else {
-                            std::thread::yield_now();
-                        }
-                    }
+                    None if !slow_poll => std::thread::yield_now(),
+                    None => {}
                 }
             }
             let count = latencies.len() as u64;
@@ -903,12 +930,15 @@ struct ChaosResult {
 }
 
 fn unique_dir(tag: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
     let directory = std::env::temp_dir().join(format!(
         "talos-bench-{tag}-{}-{}",
         std::process::id(),
         now_ns()
     ));
     let _ = fs::create_dir_all(&directory);
+    let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o755));
     directory
 }
 
@@ -1201,6 +1231,14 @@ fn main() -> Result<()> {
     let chaos = measure_chaos()?;
     let loc = audit_loc();
 
+    let mut all_passed = true;
+    let mut check = |pass: bool| -> &'static str {
+        if !pass {
+            all_passed = false;
+        }
+        mark(pass)
+    };
+
     let mut out = String::new();
     writeln!(out, "# Talos v0.1 Benchmark Report\n")?;
     writeln!(out, "Generated host: `{}`\n", host_description())?;
@@ -1218,25 +1256,25 @@ fn main() -> Result<()> {
         out,
         "| Idle node VmRSS | {:.2} MB | < 8 MB | {} |",
         footprint.idle_rss_kb as f64 / 1024.0,
-        mark(footprint.idle_rss_kb < 8 * 1024)
+        check(footprint.idle_rss_kb < 8 * 1024)
     )?;
     writeln!(
         out,
         "| Steady RSS growth | {} KB | 0 KB | {} |",
         footprint.rss_growth_kb,
-        mark(footprint.rss_growth_kb == 0)
+        check(footprint.rss_growth_kb == 0)
     )?;
     writeln!(
         out,
         "| Talos extra hot-path allocations / 1000 frames | {} | 0 | {} |",
         footprint.allocations,
-        mark(footprint.allocations == 0)
+        check(footprint.allocations == 0)
     )?;
     writeln!(
         out,
         "| Stripped `talos` | {:.2} MB | < 15 MB | {} |",
         footprint.talos_bytes as f64 / 1_048_576.0,
-        mark(footprint.talos_bytes < 15 * 1_048_576)
+        check(footprint.talos_bytes < 15 * 1_048_576)
     )?;
     writeln!(
         out,
@@ -1275,7 +1313,7 @@ fn main() -> Result<()> {
             stats.max_us,
             stats.count,
             rule,
-            mark(pass)
+            check(pass)
         )?;
     }
     let single_p99 = fanout_baseline.p99_us;
@@ -1286,12 +1324,12 @@ fn main() -> Result<()> {
     };
     writeln!(
         out,
-        "\nFan-out 1 publisher → 4 subscribers (1080p): P99 {} µs vs same-polling single-subscriber baseline {} µs, \
+        "\nFan-out 1 publisher → 4 subscribers (1080p): P99 {} µs vs event-driven single-subscriber baseline {} µs, \
          increase {:.1}% (red line < 15%) — **{}**. Per-subscriber counts: {:?}.\n",
         fanout.p99_us,
         single_p99,
         fanout_increase,
-        mark(fanout_increase < 15.0),
+        check(fanout_increase < 15.0),
         fanout_counts
     )?;
 
@@ -1308,13 +1346,13 @@ fn main() -> Result<()> {
         "| Publisher cadence jitter P99 | {:.3}% (interval P99 {} µs) | < 0.5% | {} |",
         load.jitter_pct,
         load.publisher_p99_us,
-        mark(load.jitter_pct < 0.5)
+        check(load.jitter_pct < 0.5)
     )?;
     writeln!(
         out,
         "| Fast consumer receive rate | {:.1}% | 100% | {} |",
         load.fast_rate_pct,
-        mark(load.fast_rate_pct >= 99.9)
+        check(load.fast_rate_pct >= 99.9)
     )?;
     writeln!(
         out,
@@ -1325,7 +1363,7 @@ fn main() -> Result<()> {
         out,
         "| Framework control-loop CPU (single core) | {:.2}% | < 2% | {} |",
         load.control_loop_cpu_pct,
-        mark(load.control_loop_cpu_pct < 2.0)
+        check(load.control_loop_cpu_pct < 2.0)
     )?;
     writeln!(
         out,
@@ -1348,14 +1386,14 @@ fn main() -> Result<()> {
             name,
             stats.p50_us,
             stats.p99_us,
-            mark(stats.p99_us < 2000)
+            check(stats.p99_us < 2000)
         )?;
     }
     writeln!(
         out,
         "| Node recovery after `kill -9` | {} ms | < 500 ms | {} |",
         chaos.recovery_ms,
-        mark(chaos.recovery_ms < 500)
+        check(chaos.recovery_ms < 500)
     )?;
     writeln!(
         out,
@@ -1365,19 +1403,19 @@ fn main() -> Result<()> {
         } else {
             "no"
         },
-        mark(chaos.upstream_progressed)
+        check(chaos.upstream_progressed)
     )?;
     writeln!(
         out,
         "| Residual processes after `kill -9` supervisor | {} | 0 | {} |",
         chaos.residual_processes,
-        mark(chaos.residual_processes == 0)
+        check(chaos.residual_processes == 0)
     )?;
     writeln!(
         out,
         "| Orphan `/dev/shm` reclaim on next start | {:.0}% | 100% | {} |",
         chaos.shm_reclaim_pct,
-        mark(chaos.shm_reclaim_pct >= 100.0)
+        check(chaos.shm_reclaim_pct >= 100.0)
     )?;
 
     writeln!(out, "\n## 5. Developer LOC audit\n")?;
@@ -1394,7 +1432,7 @@ fn main() -> Result<()> {
             row.path,
             row.lines,
             row.limit,
-            mark(row.lines < row.limit)
+            check(row.lines < row.limit)
         )?;
     }
 
@@ -1403,6 +1441,9 @@ fn main() -> Result<()> {
         let path = workspace_root().join("docs/BENCHMARK_V0_1.md");
         fs::write(&path, &out).with_context(|| format!("write {}", path.display()))?;
         println!("report written to {}", path.display());
+    }
+    if !all_passed {
+        bail!("one or more benchmark red lines failed");
     }
     Ok(())
 }

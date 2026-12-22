@@ -19,12 +19,18 @@ fn workspace_root() -> PathBuf {
 }
 
 fn target_dir() -> PathBuf {
-    std::env::current_exe()
-        .expect("current exe")
-        .parent()
-        .and_then(Path::parent)
-        .expect("target profile dir")
-        .to_path_buf()
+    let exe = std::env::current_exe().expect("current exe");
+    // Cargo >= 1.100 places test binaries under `<target>/<profile>/build/<pkg>/<hash>/out/<bin>`,
+    // whereas older Cargo uses `<target>/<profile>/deps/<bin>`. Walk ancestors to find the
+    // profile directory (`debug` or `release`) reliably across both layouts.
+    for ancestor in exe.ancestors().skip(1) {
+        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, "debug" | "release") {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    workspace_root().join("target").join("debug")
 }
 
 fn library_path(target: &Path) -> PathBuf {

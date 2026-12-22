@@ -124,13 +124,76 @@ pub fn record(topics: &[String], output: &Path, duration: Option<u64>) -> Result
     Ok(())
 }
 
+/// Read-only memory mapping for streaming large MCAP files without loading them into RAM.
+struct MmapFile {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+impl MmapFile {
+    fn open(path: &Path) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("unable to open {}", path.display()))?;
+        let len = usize::try_from(
+            file.metadata()
+                .with_context(|| format!("unable to stat {}", path.display()))?
+                .len(),
+        )
+        .context("MCAP file too large to map")?;
+        if len == 0 {
+            return Ok(Self {
+                ptr: core::ptr::null_mut(),
+                len: 0,
+            });
+        }
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor of length `len > 0`;
+        // `MAP_PRIVATE | PROT_READ` creates an immutable read-only mapping owned by `MmapFile`.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("unable to mmap {}", path.display()));
+        }
+        Ok(Self { ptr, len })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.ptr` is a valid read-only mapping of `self.len` bytes for `&self`.
+        unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        if self.len > 0 && !self.ptr.is_null() {
+            // SAFETY: `self.ptr` and `self.len` come from a successful `libc::mmap` call.
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
 /// `talos play <file.mcap> [--rate N]`.
 pub fn play(file: &Path, rate: f64) -> Result<()> {
     if !(rate.is_finite() && rate > 0.0) {
         bail!("--rate must be a positive number");
     }
-    let bytes =
-        std::fs::read(file).with_context(|| format!("unable to read {}", file.display()))?;
+    let mapping = MmapFile::open(file)?;
+    let bytes = mapping.as_slice();
     let node = observe::create_node("talos-play")?;
     signals::install()?;
 
@@ -139,7 +202,7 @@ pub fn play(file: &Path, rate: f64) -> Result<()> {
     let mut start: Option<Instant> = None;
     let mut replayed: u64 = 0;
 
-    for message in MessageStream::new(&bytes)
+    for message in MessageStream::new(bytes)
         .map_err(|error| anyhow!("unable to parse MCAP {}: {error}", file.display()))?
     {
         if signals::interrupted() {

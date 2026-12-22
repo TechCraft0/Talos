@@ -211,6 +211,18 @@ impl ControlServer {
         let _ = self.listener.try_wait(|_| {});
     }
 
+    /// Waits for a control-plane wake-up notification up to `timeout`.
+    ///
+    /// Returns `Ok(true)` if interrupted by a signal (`SIGINT`/`SIGTERM`), `Ok(false)`
+    /// on notification or timeout.
+    pub fn wait(&self, timeout: Duration) -> Result<bool> {
+        match self.listener.timed_wait(|_| {}, timeout) {
+            Ok(_) => Ok(false),
+            Err(iceoryx2::port::listener::ListenerWaitError::InterruptSignal) => Ok(true),
+            Err(error) => Err(Error::Ipc(error.to_string())),
+        }
+    }
+
     /// Handles every queued request using `handler`, sending one response per request.
     pub fn poll<F>(&self, mut handler: F) -> Result<usize>
     where

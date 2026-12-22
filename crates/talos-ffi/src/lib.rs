@@ -266,18 +266,20 @@ fn worker_main(
         let started = Instant::now();
         let current_state = state.clone();
         let current_params = params.clone();
-        let _ = control.poll(|command: &ControlCommand| {
-            let mut current = node_state_from_u8(current_state.load(Ordering::Relaxed));
-            let response = match current_params.lock() {
-                Ok(mut table) => apply_command(command, &mut current, &mut table),
-                Err(poisoned) => {
-                    let mut table = poisoned.into_inner();
-                    apply_command(command, &mut current, &mut table)
-                }
-            };
-            current_state.store(node_state_to_u8(current), Ordering::Relaxed);
-            response
-        });
+        let handled = control
+            .poll(|command: &ControlCommand| {
+                let mut current = node_state_from_u8(current_state.load(Ordering::Relaxed));
+                let response = match current_params.lock() {
+                    Ok(mut table) => apply_command(command, &mut current, &mut table),
+                    Err(poisoned) => {
+                        let mut table = poisoned.into_inner();
+                        apply_command(command, &mut current, &mut table)
+                    }
+                };
+                current_state.store(node_state_to_u8(current), Ordering::Relaxed);
+                response
+            })
+            .unwrap_or(0);
         let _ = telemetry.maybe_publish(
             node_state_from_u8(state.load(Ordering::Relaxed)),
             loop_count,
@@ -287,7 +289,9 @@ fn worker_main(
         );
         last_cycle_ns = started.elapsed().as_nanos() as u64;
         loop_count = loop_count.wrapping_add(1);
-        thread::sleep(Duration::from_millis(1));
+        if handled == 0 {
+            let _ = control.wait(Duration::from_millis(50));
+        }
     }
 }
 
