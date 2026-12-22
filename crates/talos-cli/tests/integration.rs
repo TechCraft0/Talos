@@ -570,3 +570,127 @@ fn top_prints_header_and_exits() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn mcap_zstd_record_embeds_metadata_and_replays_losslessly() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("mcap-zstd");
+    let output = dir.join("compressed.mcap");
+    let config_file = dir.join("lidar.json");
+    fs::write(&config_file, r#"{"sensor":"hesai-64","bound_m":0.02}"#)?;
+
+    let topic = format!("/it/zstd-{}", std::process::id());
+    let node = observe::create_node("it-mcap-zstd")?;
+    let details = TypeDetailsRecord {
+        payload: TypeDetail::__internal_new_from_parts(TypeVariant::Dynamic, "[u8]", 1, 64)
+            .unwrap(),
+        user_header: TypeDetail::__internal_new_from_parts(TypeVariant::FixedSize, "()", 0, 1)
+            .unwrap(),
+    };
+    let publisher = RawPublisher::open_or_create(
+        &node,
+        &topic,
+        &details,
+        Some(DynamicMeta::TYPE_NAME),
+        Some(DynamicMeta::TYPE_HASH),
+    )?;
+
+    let mut recorder = Command::new(TALOS)
+        .args([
+            "record",
+            "--topic",
+            &topic,
+            "--compress",
+            "zstd",
+            "--attach",
+        ])
+        .arg(&config_file)
+        .arg("--output")
+        .arg(&output)
+        .args(["--duration", "2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn zstd talos record")?;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            observe::scan_topics(&node).is_ok_and(|topics| {
+                topics
+                    .iter()
+                    .any(|entry| entry.name == topic && entry.subscribers >= 1)
+            })
+        }),
+        "zstd recorder did not attach"
+    );
+
+    for index in 0..10u64 {
+        let mut raw = vec![0xABu8; 128 + 2048];
+        let header = MsgHeader::new(DynamicMeta::TYPE_HASH, index, observe::monotonic_ns());
+        // SAFETY: `raw` is 2176 bytes and large enough for `MsgHeader`.
+        unsafe {
+            std::ptr::write_unaligned(raw.as_mut_ptr().cast::<MsgHeader>(), header);
+        }
+        raw[128..136].copy_from_slice(&index.to_le_bytes());
+        publisher.send_raw(&raw)?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        wait_with_timeout(&mut recorder, Duration::from_secs(10))?,
+        "zstd talos record did not exit"
+    );
+
+    let bytes = fs::read(&output)?;
+    let summary = mcap::Summary::read(&bytes)?.context("MCAP summary missing")?;
+    assert!(
+        summary
+            .chunk_indexes
+            .iter()
+            .any(|chunk| chunk.compression == "zstd"),
+        "expected zstd-compressed MCAP chunks"
+    );
+    assert!(
+        summary
+            .metadata_indexes
+            .iter()
+            .any(|meta| meta.name == "talos.recording"),
+        "expected self-contained talos.recording metadata"
+    );
+    assert!(
+        summary
+            .attachment_indexes
+            .iter()
+            .any(|att| att.name == "lidar.json" && att.media_type == "application/json"),
+        "expected attached lidar.json in MCAP"
+    );
+
+    // Verify lossless replay from the zstd-compressed MCAP via `talos play`.
+    let subscriber = RawSubscriber::open_with_buffer(&node, &topic, &details, 16)?;
+    let mut player = Command::new(TALOS)
+        .arg("play")
+        .arg(&output)
+        .args(["--rate", "4"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn talos play on zstd mcap")?;
+
+    let mut seqs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seqs.len() < 10 && Instant::now() < deadline {
+        if let Some(sample) = subscriber.receive()? {
+            let raw = observe::sample_bytes(&sample);
+            let header = observe::read_header(raw).context("zstd replay header")?;
+            assert_eq!(&raw[128..136], &header.seq.to_le_bytes());
+            seqs.push(header.seq);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let _ = wait_with_timeout(&mut player, Duration::from_secs(5));
+    assert_eq!(seqs, (0..10).collect::<Vec<_>>());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

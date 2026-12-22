@@ -50,6 +50,22 @@
 #define TALOS_MSG_TENSOR_TYPE_HASH 7297604221276416551
 
 /**
+ * FNV-1a hash of [`Twist::TYPE_NAME`]; exported as `TALOS_MSG_TWIST_TYPE_HASH`.
+ */
+#define TALOS_MSG_TWIST_TYPE_HASH 12543444995922197489ull
+
+/**
+ * FNV-1a hash of [`ControlCmd::TYPE_NAME`]; exported as `TALOS_MSG_CONTROL_CMD_TYPE_HASH`.
+ */
+#define TALOS_MSG_CONTROL_CMD_TYPE_HASH 16406763998682034665ull
+
+/**
+ * FNV-1a hash of [`CompressedImage::TYPE_NAME`]; exported as
+ * `TALOS_MSG_COMPRESSED_IMAGE_TYPE_HASH`.
+ */
+#define TALOS_MSG_COMPRESSED_IMAGE_TYPE_HASH 2523265493152601836
+
+/**
  * Pixel format code stored in [`Image::pixel_format`].
  */
 enum TalosPixelFormat
@@ -173,6 +189,63 @@ typedef uint16_t TalosTensorElement;
 #endif // __cplusplus
 
 /**
+ * Unified payload compression codec identifier shared across compressed messages.
+ */
+enum TalosPayloadCodec
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint16_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * Uncompressed raw bytes.
+   */
+  TalosPayloadCodec_Raw = 0,
+  /**
+   * JPEG image bitstream.
+   */
+  TalosPayloadCodec_Jpeg = 1,
+  /**
+   * PNG image bitstream (including 16-bit lossless depth).
+   */
+  TalosPayloadCodec_Png = 2,
+  /**
+   * H.264 / AVC Annex-B bitstream.
+   */
+  TalosPayloadCodec_H264 = 3,
+  /**
+   * H.265 / HEVC Annex-B bitstream.
+   */
+  TalosPayloadCodec_H265 = 4,
+  /**
+   * Zstandard compressed payload.
+   */
+  TalosPayloadCodec_Zstd = 5,
+  /**
+   * LZ4 compressed payload.
+   */
+  TalosPayloadCodec_Lz4 = 6,
+  /**
+   * Spindle-fast spinning LiDAR compressed sweep.
+   */
+  TalosPayloadCodec_SpindleFast = 7,
+  /**
+   * RVL lossless depth image compression.
+   */
+  TalosPayloadCodec_Rvl = 8,
+  /**
+   * Application-defined codec.
+   */
+  TalosPayloadCodec_Custom = 65535,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum TalosPayloadCodec TalosPayloadCodec;
+#else
+typedef uint16_t TalosPayloadCodec;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * Inertial measurement sample (track A, 128 bytes).
  */
 typedef struct TALOS_ALIGN(64) TalosImu {
@@ -279,6 +352,70 @@ typedef struct TALOS_ALIGN(64) TalosDetection2DArray {
    */
   struct TalosDetection2D detections[TalosMAX_DETECTIONS];
 } TalosDetection2DArray;
+
+/**
+ * Velocity command or measurement in body frame (track A, 128 bytes).
+ */
+typedef struct TALOS_ALIGN(64) TalosTwist {
+  /**
+   * Talos message header.
+   */
+  TalosMsgHeader header;
+  /**
+   * Linear velocity `[vx, vy, vz]` in m/s.
+   */
+  double linear[3];
+  /**
+   * Angular velocity `[wx, wy, wz]` in rad/s.
+   */
+  double angular[3];
+  /**
+   * Reserved for future fields and explicit 64-byte tail alignment.
+   */
+  uint8_t reserved[16];
+} TalosTwist;
+
+/**
+ * Actuator / vehicle motion control command (track A, 128 bytes).
+ */
+typedef struct TALOS_ALIGN(64) TalosControlCmd {
+  /**
+   * Talos message header.
+   */
+  TalosMsgHeader header;
+  /**
+   * Steering angle command in radians (positive = left).
+   */
+  float steering_rad;
+  /**
+   * Normalized throttle command in `[0.0, 1.0]`.
+   */
+  float throttle;
+  /**
+   * Normalized brake command in `[0.0, 1.0]`.
+   */
+  float brake;
+  /**
+   * Desired longitudinal speed in m/s.
+   */
+  float target_speed_mps;
+  /**
+   * Gear selector (`-1` = reverse, `0` = neutral/park, `1` = drive).
+   */
+  int8_t gear;
+  /**
+   * Emergency stop flag (`0` = normal, non-zero = e-stop).
+   */
+  uint8_t emergency_stop;
+  /**
+   * Control mode bitfield; application-defined.
+   */
+  uint16_t flags;
+  /**
+   * Reserved for future fields and explicit 64-byte tail alignment.
+   */
+  uint8_t reserved[44];
+} TalosControlCmd;
 
 /**
  * 64-byte image metadata block (track B), placed at byte offset
@@ -392,5 +529,47 @@ typedef struct TALOS_ALIGN(64) TalosTensor {
    */
   uint8_t reserved[16];
 } TalosTensor;
+
+/**
+ * 64-byte compressed image / video frame metadata block (track B).
+ *
+ * The compressed bitstream starts at [`talos_abi::DYNAMIC_PAYLOAD_OFFSET`]; the 64-byte
+ * `MsgHeader` and this 64-byte metadata block remain uncompressed so diagnostics and
+ * recorders can inspect timestamps, dimensions and codec without decoding.
+ */
+typedef struct TALOS_ALIGN(64) TalosCompressedImage {
+  /**
+   * Image width in pixels.
+   */
+  uint32_t width;
+  /**
+   * Image height in pixels.
+   */
+  uint32_t height;
+  /**
+   * Compression codec of the payload bitstream.
+   */
+  TalosPayloadCodec codec;
+  /**
+   * Bitstream flags (bit 0 = keyframe for H.264/H.265).
+   */
+  uint16_t flags;
+  /**
+   * Reserved for alignment.
+   */
+  uint32_t reserved0;
+  /**
+   * Stable hash of the camera/frame identifier.
+   */
+  uint64_t frame_id_hash;
+  /**
+   * Hardware buffer descriptor; zeroed for inline shared memory.
+   */
+  TalosHwBufferDescriptor hw_desc;
+  /**
+   * Reserved for future metadata fields.
+   */
+  uint8_t reserved[24];
+} TalosCompressedImage;
 
 #endif  /* TALOS_MSGS_H */

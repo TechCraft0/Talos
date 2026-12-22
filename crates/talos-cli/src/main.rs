@@ -65,6 +65,12 @@ enum Command {
         /// Stop after this many seconds instead of waiting for Ctrl-C.
         #[arg(long, value_name = "SECONDS")]
         duration: Option<u64>,
+        /// MCAP chunk compression (`none` or `zstd`).
+        #[arg(long, value_enum, default_value_t = mcap_io::RecordCompression::None)]
+        compress: mcap_io::RecordCompression,
+        /// Embed config or calibration files as MCAP attachments (repeatable).
+        #[arg(long, value_name = "FILE")]
+        attach: Vec<PathBuf>,
     },
     /// Replay an MCAP file at its original timestamp cadence.
     Play {
@@ -95,7 +101,17 @@ fn main() -> anyhow::Result<()> {
             topic,
             output,
             duration,
-        } => mcap_io::record(&topic, &output, duration),
+            compress,
+            attach,
+        } => mcap_io::record_with_options(
+            &topic,
+            &output,
+            duration,
+            &mcap_io::RecordOptions {
+                compression: compress,
+                attachments: attach,
+            },
+        ),
         Command::Play { file, rate } => mcap_io::play(&file, rate),
     }
 }

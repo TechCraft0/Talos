@@ -13,6 +13,7 @@ pub mod encoder;
 pub mod foxglove;
 
 use core::mem::size_of;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -21,18 +22,18 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context as _, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use talos_abi::{type_hash, DynamicMsg, MsgHeader, TypeHash, MSG_MAGIC};
+use talos_abi::{DynamicMsg, MsgHeader, TypeHash, MSG_MAGIC};
 use talos_core::context::Context;
 use talos_core::raw::{discover_type_name, ByteSubscriber};
 use talos_core::transport::Qos;
-use talos_msgs::{Detection2D, Detection2DArray, Image, Odometry, PointCloud};
+use talos_msgs::{CompressedImage, Detection2D, Detection2DArray, Image, Odometry, PointCloud};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use crate::encoder::{CpuJpegEncoder, FrameEncoder, ImageFrame};
 
-/// Stable hash of an already-compressed image message (reserved for v0.2 encoders).
-pub const COMPRESSED_IMAGE_HASH: u64 = type_hash("talos.msgs.CompressedImage");
+/// Stable hash of [`talos_msgs::CompressedImage`].
+pub const COMPRESSED_IMAGE_HASH: u64 = CompressedImage::TYPE_HASH;
 
 /// Command-line usage.
 pub const USAGE: &str = "talos-bridge --topics /cam_front/image,/det_out [--fps 5] \
@@ -131,6 +132,8 @@ pub struct Channel {
 pub struct Frame {
     /// Target Foxglove channel.
     pub channel_id: u32,
+    /// Sample monotonic timestamp in nanoseconds (from `MsgHeader::timestamp_ns`).
+    pub timestamp_ns: u64,
     /// JSON payload.
     pub payload: Vec<u8>,
 }
@@ -248,9 +251,12 @@ fn run_poll(config: Config, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
                         continue;
                     }
                     next_frame[index] = now + period;
-                    if let Some(payload) = encode_sample(sample.bytes(), &encoder) {
+                    if let Some((timestamp_ns, payload)) =
+                        encode_sample_with_timestamp(sample.bytes(), &encoder)
+                    {
                         let _ = shared.sender.send(Frame {
                             channel_id: shared.channels[index].id,
+                            timestamp_ns,
                             payload,
                         });
                     }
@@ -265,6 +271,13 @@ fn run_poll(config: Config, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
 
 /// Converts one raw Talos sample into a Foxglove JSON payload.
 pub fn encode_sample(bytes: &[u8], encoder: &dyn FrameEncoder) -> Option<Vec<u8>> {
+    encode_sample_with_timestamp(bytes, encoder).map(|(_, payload)| payload)
+}
+
+fn encode_sample_with_timestamp(
+    bytes: &[u8],
+    encoder: &dyn FrameEncoder,
+) -> Option<(u64, Vec<u8>)> {
     if bytes.len() < size_of::<MsgHeader>() {
         return None;
     }
@@ -340,7 +353,8 @@ pub fn encode_sample(bytes: &[u8], encoder: &dyn FrameEncoder) -> Option<Vec<u8>
             return None;
         }
     };
-    serde_json::to_vec(&value).ok()
+    let payload = serde_json::to_vec(&value).ok()?;
+    Some((header.timestamp_ns, payload))
 }
 
 /// Emits at most one warning per unknown `type_hash` every five seconds.
@@ -377,6 +391,19 @@ fn guess_format(payload: &[u8]) -> &'static str {
     }
 }
 
+fn server_info() -> String {
+    json!({
+        "op": "serverInfo",
+        "name": "talos-bridge",
+        "capabilities": [],
+        "supportedEncodings": ["json"],
+        "metadata": {
+            "talos_version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+    .to_string()
+}
+
 fn advertise(shared: &Shared) -> String {
     let channels: Vec<Value> = shared
         .channels
@@ -387,10 +414,50 @@ fn advertise(shared: &Shared) -> String {
                 "topic": channel.topic,
                 "encoding": "json",
                 "schemaName": channel.schema,
+                "schema": "",
             })
         })
         .collect();
     json!({"op": "advertise", "channels": channels}).to_string()
+}
+
+fn apply_client_message(text: &str, shared: &Shared, subscriptions: &mut HashMap<u32, u32>) {
+    let Ok(message) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    match message.get("op").and_then(Value::as_str) {
+        Some("subscribe") => {
+            let Some(items) = message.get("subscriptions").and_then(Value::as_array) else {
+                return;
+            };
+            for item in items {
+                let Some(sub_id) = item.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let Some(chan_id) = item.get("channelId").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let (Ok(sub_id), Ok(chan_id)) = (u32::try_from(sub_id), u32::try_from(chan_id))
+                else {
+                    continue;
+                };
+                if shared.channels.iter().any(|ch| ch.id == chan_id) {
+                    subscriptions.insert(sub_id, chan_id);
+                }
+            }
+        }
+        Some("unsubscribe") => {
+            let Some(ids) = message.get("subscriptionIds").and_then(Value::as_array) else {
+                return;
+            };
+            for id in ids {
+                if let Some(sub_id) = id.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    subscriptions.remove(&sub_id);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Serves Foxglove WebSocket clients forever.
@@ -407,21 +474,49 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> Result<()> {
 }
 
 async fn handle_client(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
-    let mut socket = tokio_tungstenite::accept_async(stream)
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut socket =
+        tokio_tungstenite::accept_hdr_async(stream, |request: &Request, mut response: Response| {
+            if let Some(protocols) = request.headers().get("sec-websocket-protocol") {
+                if protocols
+                    .to_str()
+                    .unwrap_or_default()
+                    .split(',')
+                    .any(|proto| proto.trim() == foxglove::SUBPROTOCOL)
+                {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static(foxglove::SUBPROTOCOL),
+                    );
+                }
+            }
+            Ok(response)
+        })
         .await
         .context("websocket handshake")?;
+
     socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(advertise(
-            &shared,
-        )))
+        .send(Message::Text(server_info()))
+        .await
+        .context("send serverInfo")?;
+    socket
+        .send(Message::Text(advertise(&shared)))
         .await
         .context("send advertise")?;
+
+    let mut subscriptions: HashMap<u32, u32> = HashMap::new();
     let mut receiver = shared.subscribe();
     loop {
         tokio::select! {
             incoming = socket.next() => {
                 match incoming {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
+                    Some(Ok(Message::Text(text))) => {
+                        apply_client_message(&text, &shared, &mut subscriptions);
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(error)) => return Err(error.into()),
                     Some(Ok(_)) => {}
                 }
@@ -429,11 +524,19 @@ async fn handle_client(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
             frame = receiver.recv() => {
                 match frame {
                     Ok(frame) => {
-                        let message = foxglove::message_frame(frame.channel_id, &frame.payload);
-                        socket
-                            .send(tokio_tungstenite::tungstenite::Message::Binary(message))
-                            .await
-                            .context("send frame")?;
+                        for (&sub_id, &chan_id) in &subscriptions {
+                            if chan_id == frame.channel_id {
+                                let message = foxglove::message_frame(
+                                    sub_id,
+                                    frame.timestamp_ns,
+                                    &frame.payload,
+                                );
+                                socket
+                                    .send(Message::Binary(message))
+                                    .await
+                                    .context("send frame")?;
+                            }
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,

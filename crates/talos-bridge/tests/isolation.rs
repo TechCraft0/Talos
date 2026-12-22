@@ -10,8 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
-use serde_json::Value;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
 use talos_core::context::Context;
 use talos_core::raw::discover_type_name;
 use talos_core::transport::{DynamicPublisher, Qos};
@@ -129,15 +129,35 @@ async fn stalled_client_never_backpressures_publisher_and_bridge_memory_is_bound
     let pid = child.0.id();
 
     let mut stalled = connect(port).await;
+    let server_info_msg = tokio::time::timeout(Duration::from_secs(2), stalled.next())
+        .await
+        .expect("serverInfo timeout")
+        .expect("serverInfo message")
+        .expect("serverInfo ok");
+    let Message::Text(server_info_text) = server_info_msg else {
+        panic!("expected serverInfo text");
+    };
+    let server_info: Value = serde_json::from_str(&server_info_text).expect("serverInfo json");
+    assert_eq!(server_info["op"], "serverInfo");
+
     let advertise = tokio::time::timeout(Duration::from_secs(2), stalled.next())
         .await
         .expect("advertise timeout")
         .expect("advertise message")
         .expect("advertise ok");
-    assert!(
-        matches!(advertise, Message::Text(_)),
-        "expected advertise text"
-    );
+    let Message::Text(advertise_text) = advertise else {
+        panic!("expected advertise text");
+    };
+    let advertise_json: Value = serde_json::from_str(&advertise_text).expect("advertise json");
+    assert_eq!(advertise_json["op"], "advertise");
+
+    // Subscribe the stalled client so the bridge actively attempts to push frames to it.
+    stalled
+        .send(Message::Text(
+            json!({"op": "subscribe", "subscriptions": [{"id": 1, "channelId": 1}]}).to_string(),
+        ))
+        .await
+        .expect("send stalled subscribe");
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     let baseline = rss_kb(pid).expect("bridge rss");
@@ -149,8 +169,26 @@ async fn stalled_client_never_backpressures_publisher_and_bridge_memory_is_bound
     tokio::time::sleep(Duration::from_millis(500)).await;
     let after_stall = rss_kb(pid).expect("bridge rss");
 
-    // A fresh client still receives streamed frames.
+    // A fresh client negotiates handshake, subscribes with custom subscription id 7,
+    // receives a valid Foxglove v1 binary frame, then unsubscribes cleanly.
     let mut fresh = connect(port).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), fresh.next())
+        .await
+        .expect("fresh serverInfo timeout")
+        .expect("fresh serverInfo")
+        .expect("fresh serverInfo ok");
+    let _ = tokio::time::timeout(Duration::from_secs(2), fresh.next())
+        .await
+        .expect("fresh advertise timeout")
+        .expect("fresh advertise")
+        .expect("fresh advertise ok");
+    fresh
+        .send(Message::Text(
+            json!({"op": "subscribe", "subscriptions": [{"id": 7, "channelId": 1}]}).to_string(),
+        ))
+        .await
+        .expect("send fresh subscribe");
+
     let frame = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = fresh.next().await {
             let message = message.expect("client message");
@@ -165,10 +203,12 @@ async fn stalled_client_never_backpressures_publisher_and_bridge_memory_is_bound
     assert_eq!(frame[0], 0x01, "Foxglove message data opcode");
     assert_eq!(
         u32::from_le_bytes(frame[1..5].try_into().unwrap()),
-        1,
-        "channel id"
+        7,
+        "Foxglove v1 subscription id"
     );
-    let payload: Value = serde_json::from_slice(&frame[5..]).expect("frame json");
+    let timestamp_ns = u64::from_le_bytes(frame[5..13].try_into().unwrap());
+    assert!(timestamp_ns > 0, "Foxglove v1 timestamp_ns missing");
+    let payload: Value = serde_json::from_slice(&frame[13..]).expect("frame json");
     assert_eq!(payload["format"], "jpeg");
     assert!(
         payload["data"]
@@ -177,6 +217,13 @@ async fn stalled_client_never_backpressures_publisher_and_bridge_memory_is_bound
             .unwrap_or(false),
         "jpeg data missing"
     );
+
+    fresh
+        .send(Message::Text(
+            json!({"op": "unsubscribe", "subscriptionIds": [7]}).to_string(),
+        ))
+        .await
+        .expect("send fresh unsubscribe");
 
     let (send_costs, intervals) = publisher.join().expect("publisher thread");
     let send_p99 = percentile(send_costs, 99);

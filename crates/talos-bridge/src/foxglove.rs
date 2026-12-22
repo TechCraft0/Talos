@@ -1,12 +1,16 @@
-//! Foxglove WebSocket JSON payloads and binary framing.
+//! Foxglove WebSocket v1 JSON payloads and binary framing.
 //!
-//! Text frames carry the `advertise` handshake; data frames use the Foxglove binary
-//! framing `[0x01][u32 channel_id little endian][JSON payload]`.
+//! Text frames carry `serverInfo`, `advertise`, `subscribe`, and `unsubscribe`; data frames
+//! use the standard Foxglove WebSocket v1 binary framing:
+//! `[0x01][u32 subscription_id LE][u64 timestamp_ns LE][JSON payload]`.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use talos_abi::MsgHeader;
+
+/// WebSocket subprotocol name defined by the Foxglove WebSocket v1 specification.
+pub const SUBPROTOCOL: &str = "foxglove.websocket.v1";
 
 /// Binary opcode for a message data frame.
 pub const OP_MESSAGE_DATA: u8 = 0x01;
@@ -118,11 +122,13 @@ pub fn image_annotations(header: &MsgHeader, detections: &[talos_msgs::Detection
     })
 }
 
-/// Encodes one Foxglove message data frame.
-pub fn message_frame(channel_id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5 + payload.len());
+/// Encodes one Foxglove WebSocket v1 message data frame:
+/// `[0x01][u32 subscription_id LE][u64 timestamp_ns LE][payload]`.
+pub fn message_frame(subscription_id: u32, timestamp_ns: u64, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(13 + payload.len());
     frame.push(OP_MESSAGE_DATA);
-    frame.extend_from_slice(&channel_id.to_le_bytes());
+    frame.extend_from_slice(&subscription_id.to_le_bytes());
+    frame.extend_from_slice(&timestamp_ns.to_le_bytes());
     frame.extend_from_slice(payload);
     frame
 }

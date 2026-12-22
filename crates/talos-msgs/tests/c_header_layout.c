@@ -102,6 +102,34 @@ TALOS_STATIC_ASSERT(offsetof(TalosTensor, element_type) == 16, "Tensor.element_t
 TALOS_STATIC_ASSERT(offsetof(TalosTensor, frame_id_hash) == 24, "Tensor.frame_id_hash offset");
 TALOS_STATIC_ASSERT(offsetof(TalosTensor, hw_desc) == 32, "Tensor.hw_desc offset");
 
+TALOS_STATIC_ASSERT(sizeof(TalosTwist) == 128, "Twist size");
+TALOS_STATIC_ASSERT(TALOS_ALIGNOF(TalosTwist) == 64, "Twist alignment");
+TALOS_STATIC_ASSERT(offsetof(TalosTwist, header) == 0, "Twist.header offset");
+TALOS_STATIC_ASSERT(offsetof(TalosTwist, linear) == 64, "Twist.linear offset");
+TALOS_STATIC_ASSERT(offsetof(TalosTwist, angular) == 88, "Twist.angular offset");
+TALOS_STATIC_ASSERT(offsetof(TalosTwist, reserved) == 112, "Twist.reserved offset");
+
+TALOS_STATIC_ASSERT(sizeof(TalosControlCmd) == 128, "ControlCmd size");
+TALOS_STATIC_ASSERT(TALOS_ALIGNOF(TalosControlCmd) == 64, "ControlCmd alignment");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, header) == 0, "ControlCmd.header offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, steering_rad) == 64, "ControlCmd.steering_rad offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, throttle) == 68, "ControlCmd.throttle offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, brake) == 72, "ControlCmd.brake offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, target_speed_mps) == 76, "ControlCmd.target_speed_mps offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, gear) == 80, "ControlCmd.gear offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, emergency_stop) == 81, "ControlCmd.emergency_stop offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, flags) == 82, "ControlCmd.flags offset");
+TALOS_STATIC_ASSERT(offsetof(TalosControlCmd, reserved) == 84, "ControlCmd.reserved offset");
+
+TALOS_STATIC_ASSERT(sizeof(TalosCompressedImage) == 64, "CompressedImage metadata size");
+TALOS_STATIC_ASSERT(TALOS_ALIGNOF(TalosCompressedImage) == 64, "CompressedImage metadata alignment");
+TALOS_STATIC_ASSERT(offsetof(TalosCompressedImage, width) == 0, "CompressedImage.width offset");
+TALOS_STATIC_ASSERT(offsetof(TalosCompressedImage, height) == 4, "CompressedImage.height offset");
+TALOS_STATIC_ASSERT(offsetof(TalosCompressedImage, codec) == 8, "CompressedImage.codec offset");
+TALOS_STATIC_ASSERT(offsetof(TalosCompressedImage, flags) == 10, "CompressedImage.flags offset");
+TALOS_STATIC_ASSERT(offsetof(TalosCompressedImage, frame_id_hash) == 16, "CompressedImage.frame_id_hash offset");
+TALOS_STATIC_ASSERT(offsetof(TalosCompressedImage, hw_desc) == 24, "CompressedImage.hw_desc offset");
+
 int main(void) {
     return 0;
 }

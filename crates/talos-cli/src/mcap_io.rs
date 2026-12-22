@@ -4,14 +4,15 @@
 //! metadata, so replay can rebuild the exact iceoryx2 service type without any
 //! message crate.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufWriter;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use mcap::records::MessageHeader as McapMessageHeader;
-use mcap::{MessageStream, Writer};
+use mcap::records::{MessageHeader as McapMessageHeader, Metadata as McapMetadata};
+use mcap::{Attachment, Compression, MessageStream, WriteOptions, Writer};
 
 use crate::observe::{self, RawPublisher, RawSubscriber, TypeDetailsRecord};
 use crate::signals;
@@ -19,10 +20,57 @@ use crate::signals;
 const META_ATTR_TYPE_NAME: &str = "talos.attr.type_name";
 const META_ATTR_TYPE_HASH: &str = "talos.attr.type_hash";
 const MESSAGE_ENCODING: &str = "talos.abi";
+const RECORDING_METADATA_NAME: &str = "talos.recording";
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// `talos record --topic t1,t2 --output file.mcap`.
+/// Chunk compression algorithm used by `talos record`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum RecordCompression {
+    /// Store MCAP chunks uncompressed.
+    #[default]
+    None,
+    /// Compress MCAP chunks with Zstandard.
+    Zstd,
+}
+
+impl RecordCompression {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zstd => "zstd",
+        }
+    }
+
+    fn to_mcap(self) -> Option<Compression> {
+        match self {
+            Self::None => None,
+            Self::Zstd => Some(Compression::Zstd),
+        }
+    }
+}
+
+/// Recording options for `talos record`.
+#[derive(Debug, Clone, Default)]
+pub struct RecordOptions {
+    /// Chunk compression algorithm.
+    pub compression: RecordCompression,
+    /// Optional files (configs, calibrations) embedded as MCAP attachments.
+    pub attachments: Vec<PathBuf>,
+}
+
+/// `talos record --topic t1,t2 --output file.mcap [--compress zstd] [--attach file]`.
 pub fn record(topics: &[String], output: &Path, duration: Option<u64>) -> Result<()> {
+    record_with_options(topics, output, duration, &RecordOptions::default())
+}
+
+/// `talos record` with explicit compression and attachment options.
+pub fn record_with_options(
+    topics: &[String],
+    output: &Path,
+    duration: Option<u64>,
+    options: &RecordOptions,
+) -> Result<()> {
     if topics.is_empty() {
         bail!("at least one --topic is required");
     }
@@ -38,8 +86,63 @@ pub fn record(topics: &[String], output: &Path, duration: Option<u64>) -> Result
 
     let file = std::fs::File::create(output)
         .with_context(|| format!("unable to create {}", output.display()))?;
-    let mut writer = Writer::new(BufWriter::new(file))
+    let write_opts = WriteOptions::new()
+        .profile("talos")
+        .library(concat!("talos-cli/", env!("CARGO_PKG_VERSION")))
+        .compression(options.compression.to_mcap());
+    let mut writer = Writer::with_options(BufWriter::new(file), write_opts)
         .map_err(|error| anyhow!("unable to initialise MCAP writer: {error}"))?;
+
+    let mono_start = observe::monotonic_ns();
+    let real_start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let wall_offset = (real_start as i128) - (mono_start as i128);
+    let mut recording_meta = BTreeMap::new();
+    recording_meta.insert(
+        "talos_version".to_owned(),
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    recording_meta.insert("abi_version".to_owned(), talos_abi::ABI_VERSION.to_string());
+    recording_meta.insert("arch".to_owned(), std::env::consts::ARCH.to_owned());
+    recording_meta.insert(
+        "compression".to_owned(),
+        options.compression.as_str().to_owned(),
+    );
+    recording_meta.insert("clock_monotonic_ns".to_owned(), mono_start.to_string());
+    recording_meta.insert("clock_realtime_ns".to_owned(), real_start.to_string());
+    recording_meta.insert("wall_offset_ns".to_owned(), wall_offset.to_string());
+    recording_meta.insert("topics".to_owned(), topics.join(","));
+    writer
+        .write_metadata(&McapMetadata {
+            name: RECORDING_METADATA_NAME.to_owned(),
+            metadata: recording_meta,
+        })
+        .map_err(|error| anyhow!("unable to write MCAP metadata: {error}"))?;
+
+    for path in &options.attachments {
+        let data = std::fs::read(path)
+            .with_context(|| format!("unable to read attachment {}", path.display()))?;
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        writer
+            .attach(&Attachment {
+                log_time: mono_start,
+                create_time: real_start,
+                name,
+                media_type: media_type_for(path).to_owned(),
+                data: Cow::Owned(data),
+            })
+            .map_err(|error| {
+                anyhow!(
+                    "unable to write MCAP attachment {}: {error}",
+                    path.display()
+                )
+            })?;
+    }
 
     let mut channels = Vec::with_capacity(topics.len());
     for topic in topics {
@@ -256,4 +359,14 @@ pub fn play(file: &Path, rate: f64) -> Result<()> {
 
     println!("replayed {replayed} messages from {}", file.display());
     Ok(())
+}
+
+fn media_type_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("toml") => "application/toml",
+        Some("json") => "application/json",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("txt" | "md") => "text/plain",
+        _ => "application/octet-stream",
+    }
 }
