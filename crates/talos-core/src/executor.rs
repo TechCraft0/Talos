@@ -273,11 +273,31 @@ pub trait Node: Sized {
         Ok(())
     }
 
-    /// Called after a runtime parameter was updated.
+    /// Called for each runtime parameter control update, with the stored value.
     fn on_param_update(&mut self, _id: u32, _value: ParamValue) {}
 
-    /// Called after a lifecycle state transition.
+    /// Called for each lifecycle state transition.
     fn on_state_change(&mut self, _from: NodeState, _to: NodeState) {}
+}
+
+fn apply_control_to_node<N: Node>(
+    node: &mut N,
+    state: &mut NodeState,
+    params: &mut ParamTable,
+    command: &talos_abi::ControlCommand,
+) -> ControlResponse {
+    let from = *state;
+    let response = control::apply_command(command, state, params);
+    if matches!(
+        command.op,
+        talos_abi::ControlOp::SetParam | talos_abi::ControlOp::ClearParam
+    ) {
+        node.on_param_update(command.param_id, response.value);
+    }
+    if from != *state {
+        node.on_state_change(from, *state);
+    }
+    response
 }
 
 /// Node-owned context: transports, wiring and control plane.
@@ -552,21 +572,16 @@ impl<N: Node + 'static> Executor<N> {
 
     /// Applies a control command (used by `ControlServer` and tests).
     pub fn apply_control(&mut self, command: &talos_abi::ControlCommand) -> ControlResponse {
-        let from = self.state;
-        let response = control::apply_command(command, &mut self.state, &mut self.context.params);
-        if matches!(
-            command.op,
-            talos_abi::ControlOp::SetParam | talos_abi::ControlOp::ClearParam
-        ) {
-            self.node.on_param_update(command.param_id, command.value);
-        }
-        if from != self.state {
-            self.node.on_state_change(from, self.state);
-        }
-        response
+        apply_control_to_node(
+            &mut self.node,
+            &mut self.state,
+            &mut self.context.params,
+            command,
+        )
     }
 
     /// Non-blocking poll: control, subscriptions and `on_tick`.
+    /// Control hooks run before the corresponding IPC response is sent.
     pub fn poll(&mut self) -> Result<Execution> {
         let cycle_start = std::time::Instant::now();
         let Self {
@@ -585,27 +600,9 @@ impl<N: Node + 'static> Executor<N> {
         } = self;
 
         let mut handled = 0usize;
-        let mut new_state = *state;
-        let mut parameter_update = None;
         let control = &context.control;
         let params = &mut context.params;
-        handled += control.poll(|command| {
-            if matches!(
-                command.op,
-                talos_abi::ControlOp::SetParam | talos_abi::ControlOp::ClearParam
-            ) {
-                parameter_update = Some((command.param_id, command.value));
-            }
-            control::apply_command(command, &mut new_state, params)
-        })?;
-        if let Some((id, value)) = parameter_update {
-            node.on_param_update(id, value);
-        }
-        if new_state != *state {
-            let from = *state;
-            *state = new_state;
-            node.on_state_change(from, new_state);
-        }
+        handled += control.poll(|command| apply_control_to_node(node, state, params, command))?;
 
         {
             let NodeContext {
