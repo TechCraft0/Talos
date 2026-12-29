@@ -55,11 +55,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Cargo resolves target directories from environment and configuration.
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+
 if [[ -n "$TARGET" ]]; then
-    PROFILE_DIR="target/${TARGET}/release"
+    PROFILE_DIR="$TARGET_DIR/${TARGET}/release"
     BUILD_ARGS=(--release --target "$TARGET")
 else
-    PROFILE_DIR="target/release"
+    PROFILE_DIR="$TARGET_DIR/release"
     BUILD_ARGS=(--release)
 fi
 
