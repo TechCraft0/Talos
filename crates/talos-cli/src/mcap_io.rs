@@ -85,6 +85,37 @@ pub fn record_with_options(
         messages: u64,
     }
 
+    let mut subscriptions = Vec::with_capacity(topics.len());
+    for topic in topics {
+        let info = scanned
+            .iter()
+            .find(|entry| &entry.name == topic)
+            .ok_or_else(|| anyhow!("topic {topic:?} is not active (try `talos list`)"))?;
+        // A recorder must not drop on a short scheduler stall: use the deepest queue the
+        // publishers allow instead of the 1-deep sensor default.
+        let buffer = info
+            .subscriber_max_buffer_size
+            .clamp(1, observe::PLAY_SUBSCRIBER_CAPACITY);
+        let subscriber = RawSubscriber::open_with_buffer(&node, topic, &info.details, buffer)?;
+        let mut metadata = info.details.to_metadata();
+        if let Some(type_hash) = info.type_hash {
+            metadata.insert(META_ATTR_TYPE_NAME.to_owned(), info.type_name.clone());
+            metadata.insert(META_ATTR_TYPE_HASH.to_owned(), type_hash.to_string());
+        }
+        subscriptions.push((topic, subscriber, metadata));
+    }
+
+    let attachments = options
+        .attachments
+        .iter()
+        .map(|path| {
+            std::fs::read(path)
+                .with_context(|| format!("unable to read attachment {}", path.display()))
+                .map(|data| (path, data))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    signals::install()?;
+
     let file = std::fs::File::create(output)
         .with_context(|| format!("unable to create {}", output.display()))?;
     let write_opts = WriteOptions::new()
@@ -122,9 +153,7 @@ pub fn record_with_options(
         })
         .map_err(|error| anyhow!("unable to write MCAP metadata: {error}"))?;
 
-    for path in &options.attachments {
-        let data = std::fs::read(path)
-            .with_context(|| format!("unable to read attachment {}", path.display()))?;
+    for (path, data) in attachments {
         let name = path
             .file_name()
             .map(|value| value.to_string_lossy().into_owned())
@@ -145,23 +174,8 @@ pub fn record_with_options(
             })?;
     }
 
-    let mut channels = Vec::with_capacity(topics.len());
-    for topic in topics {
-        let info = scanned
-            .iter()
-            .find(|entry| &entry.name == topic)
-            .ok_or_else(|| anyhow!("topic {topic:?} is not active (try `talos list`)"))?;
-        // A recorder must not drop on a short scheduler stall: use the deepest queue the
-        // publishers allow instead of the 1-deep sensor default.
-        let buffer = info
-            .subscriber_max_buffer_size
-            .clamp(1, observe::PLAY_SUBSCRIBER_CAPACITY);
-        let subscriber = RawSubscriber::open_with_buffer(&node, topic, &info.details, buffer)?;
-        let mut metadata = info.details.to_metadata();
-        if let Some(type_hash) = info.type_hash {
-            metadata.insert(META_ATTR_TYPE_NAME.to_owned(), info.type_name.clone());
-            metadata.insert(META_ATTR_TYPE_HASH.to_owned(), type_hash.to_string());
-        }
+    let mut channels = Vec::with_capacity(subscriptions.len());
+    for (topic, subscriber, metadata) in subscriptions {
         let channel_id = writer
             .add_channel(0, topic, MESSAGE_ENCODING, &metadata)
             .map_err(|error| anyhow!("unable to add MCAP channel {topic:?}: {error}"))?;
@@ -173,7 +187,6 @@ pub fn record_with_options(
         });
     }
 
-    signals::install()?;
     let deadline = duration.map(|seconds| Instant::now() + Duration::from_secs(seconds));
 
     while !signals::interrupted() {

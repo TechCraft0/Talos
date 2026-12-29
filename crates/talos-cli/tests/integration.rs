@@ -293,6 +293,43 @@ impl talos_abi::DynamicMsg for DynamicMeta {
 }
 
 #[test]
+fn mcap_record_preflight_preserves_existing_output() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("mcap-preflight");
+    let file = dir.join("existing.mcap");
+    let original = b"previous recording";
+    let node = observe::create_node("it-mcap-preflight")?;
+    let topic = format!("/it/mcap/preflight-{}", std::process::id());
+    let _publisher = RawPublisher::open_or_create(&node, &topic, &dynamic_details(), None, None)?;
+    let absent_topic = format!("{topic}/absent");
+    let absent_attachment = dir.join("absent.toml");
+
+    for (topic, attachment, error) in [
+        (absent_topic.as_str(), None, "is not active"),
+        (
+            topic.as_str(),
+            Some(absent_attachment),
+            "unable to read attachment",
+        ),
+    ] {
+        fs::write(&file, original)?;
+        let mut command = Command::new(TALOS);
+        command.args(["record", "--topic", topic, "--duration", "0"]);
+        command.arg("--output").arg(&file);
+        if let Some(attachment) = attachment {
+            command.arg("--attach").arg(attachment);
+        }
+        let result = command.output()?;
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(error), "unexpected diagnostic: {stderr}");
+        assert_eq!(fs::read(&file)?, original, "preflight altered the output");
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn mcap_record_play_roundtrip_preserves_raw_slices() -> Result<()> {
     let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let dir = unique_dir("mcap");
