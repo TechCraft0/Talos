@@ -136,6 +136,56 @@ restart = "never"
 }
 
 #[test]
+fn supervisor_stops_term_resistant_group_member_after_leader_exits() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let dir = unique_dir("shutdown-group");
+        let helper_pid = dir.join("helper.pid");
+        write(
+            &dir.join("topology.toml"),
+            &format!(
+                r#"
+[[node]]
+name = "worker"
+command = ["/bin/sh", "-c", "(trap '' TERM; exec /bin/sh -c 'echo $$ > {helper}; exec sleep 1000') & wait"]
+restart = "never"
+"#,
+                helper = helper_pid.display(),
+            ),
+        );
+        write(&dir.join("profile.toml"), "topology = \"topology.toml\"\n");
+        let mut supervisor = Command::new(TALOS)
+            .arg("up")
+            .arg(dir.join("profile.toml"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let started = wait_until(Duration::from_secs(5), || read_pid(&helper_pid).is_some());
+        kill(supervisor.id() as i32, signal);
+        let exited = wait_with_timeout(&mut supervisor, Duration::from_secs(5));
+        let stopped = read_pid(&helper_pid).is_some_and(|pid| {
+            let stopped = wait_until(Duration::from_secs(1), || {
+                fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                    // A killed orphan may remain a zombie until its new parent reaps it.
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, tail)| tail.starts_with("Z "))
+                })
+            });
+            if !stopped {
+                kill(pid, libc::SIGKILL);
+            }
+            stopped
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert!(started, "helper did not start for shutdown signal {signal}");
+        exited?;
+        assert!(supervisor.wait()?.success());
+        assert!(stopped, "helper survived shutdown signal {signal}");
+    }
+    Ok(())
+}
+
+#[test]
 fn orphan_shm_is_reclaimed_on_next_start() -> Result<()> {
     let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let dir = unique_dir("shm");
@@ -240,6 +290,43 @@ impl TypeHash for DynamicMeta {
 
 impl talos_abi::DynamicMsg for DynamicMeta {
     const META_KIND: MetaKind = MetaKind::Image;
+}
+
+#[test]
+fn mcap_record_preflight_preserves_existing_output() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("mcap-preflight");
+    let file = dir.join("existing.mcap");
+    let original = b"previous recording";
+    let node = observe::create_node("it-mcap-preflight")?;
+    let topic = format!("/it/mcap/preflight-{}", std::process::id());
+    let _publisher = RawPublisher::open_or_create(&node, &topic, &dynamic_details(), None, None)?;
+    let absent_topic = format!("{topic}/absent");
+    let absent_attachment = dir.join("absent.toml");
+
+    for (topic, attachment, error) in [
+        (absent_topic.as_str(), None, "is not active"),
+        (
+            topic.as_str(),
+            Some(absent_attachment),
+            "unable to read attachment",
+        ),
+    ] {
+        fs::write(&file, original)?;
+        let mut command = Command::new(TALOS);
+        command.args(["record", "--topic", topic, "--duration", "0"]);
+        command.arg("--output").arg(&file);
+        if let Some(attachment) = attachment {
+            command.arg("--attach").arg(attachment);
+        }
+        let result = command.output()?;
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(error), "unexpected diagnostic: {stderr}");
+        assert_eq!(fs::read(&file)?, original, "preflight altered the output");
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[test]
@@ -463,6 +550,65 @@ fn dynamic_details() -> TypeDetailsRecord {
         user_header: TypeDetail::__internal_new_from_parts(TypeVariant::FixedSize, "()", 0, 1)
             .unwrap(),
     }
+}
+
+#[test]
+fn mcap_play_exits_on_sigterm_during_message_gap() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("mcap-interrupt");
+    let file = dir.join("gap.mcap");
+    let topic = format!("/it/mcap/gap-{}", std::process::id());
+    let details = dynamic_details();
+    let mut writer = mcap::Writer::new(fs::File::create(&file)?)?;
+    let channel_id = writer.add_channel(0, &topic, "talos.abi", &details.to_metadata())?;
+    for (sequence, log_time) in [0, 30_000_000_000].into_iter().enumerate() {
+        writer.write_to_known_channel(
+            &mcap::records::MessageHeader {
+                channel_id,
+                sequence: sequence as u32,
+                log_time,
+                publish_time: log_time,
+            },
+            &[0; 128],
+        )?;
+    }
+    writer.finish()?;
+    drop(writer);
+
+    let node = observe::create_node("it-mcap-interrupt")?;
+    let _topic_owner = RawPublisher::open_or_create(&node, &topic, &details, None, None)?;
+    let subscriber = RawSubscriber::open_with_buffer(&node, &topic, &details, 2)?;
+    let mut player = Command::new(TALOS)
+        .arg("play")
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let started = wait_until(Duration::from_secs(5), || {
+        subscriber.receive().is_ok_and(|sample| sample.is_some())
+    });
+    // Ensure SIGTERM arrives while the player is waiting for the second frame.
+    std::thread::sleep(Duration::from_millis(100));
+    kill(player.id() as i32, libc::SIGTERM);
+    let exited = wait_with_timeout(&mut player, Duration::from_secs(2));
+    let output = player.wait_with_output()?;
+    fs::remove_dir_all(dir)?;
+    assert!(started, "talos play did not publish the first frame");
+    assert!(exited?, "talos play did not stop during the message gap");
+    assert!(
+        output.status.success(),
+        "talos play exited with {}",
+        output.status
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("replayed 1 messages"),
+        "unexpected playback output: {:?}",
+        output.stdout
+    );
+    assert!(
+        subscriber.receive()?.is_none(),
+        "received frame after SIGTERM"
+    );
+    Ok(())
 }
 
 #[test]

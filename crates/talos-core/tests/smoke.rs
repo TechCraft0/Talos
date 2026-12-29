@@ -137,10 +137,13 @@ fn fixed_dynamic_and_control_paths_work() -> Result<()> {
     assert_eq!(executor.node().fixed_received, 64);
     assert_eq!(executor.node().dynamic_received, 64);
 
+    let sequence_before_pause = executor.node().sequence;
     let mut pause = talos_abi::ControlCommand::new(talos_abi::ControlOp::Pause, 1);
     pause.param_id = 0;
     executor.apply_control(&pause);
     assert_eq!(executor.state(), NodeState::Paused);
+    assert!(!executor.poll()?.ticked);
+    assert_eq!(executor.node().sequence, sequence_before_pause);
 
     let mut parameter = talos_abi::ControlCommand::new(talos_abi::ControlOp::SetParam, 2);
     parameter.param_id = 42;
@@ -155,19 +158,21 @@ fn fixed_dynamic_and_control_paths_work() -> Result<()> {
     let resume = talos_abi::ControlCommand::new(talos_abi::ControlOp::Resume, 3);
     executor.apply_control(&resume);
     assert_eq!(executor.state(), NodeState::Running);
+    assert!(executor.poll()?.ticked);
+    assert_eq!(executor.node().sequence, sequence_before_pause + 1);
 
     let bypass = talos_abi::ControlCommand::new(talos_abi::ControlOp::Bypass, 4);
     executor.apply_control(&bypass);
     let mut sink = Executor::new(Sink::default(), "smoke-sink")?;
     for _ in 0..32 {
-        executor.poll()?;
+        assert!(!executor.poll()?.ticked);
         sink.poll()?;
     }
-    assert!(
-        sink.node().received > 0,
-        "sink received {}",
-        sink.node().received
-    );
+    assert_eq!(executor.node().sequence, sequence_before_pause + 1);
+    assert_eq!(sink.node().received, 1);
+
     executor.apply_control(&resume);
+    assert!(executor.poll()?.ticked);
+    assert_eq!(executor.node().sequence, sequence_before_pause + 2);
     Ok(())
 }
