@@ -632,9 +632,11 @@ impl<N: Node + 'static> Executor<N> {
         let now = std::time::Instant::now();
         let mut ticked = false;
         if now >= *next_tick {
-            node.on_tick(context)?;
+            if *state == NodeState::Running {
+                node.on_tick(context)?;
+                ticked = true;
+            }
             *next_tick = now + *tick_period;
-            ticked = true;
         }
 
         let elapsed = cycle_start.elapsed().as_nanos() as u64;
