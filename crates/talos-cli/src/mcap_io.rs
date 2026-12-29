@@ -22,6 +22,7 @@ const META_ATTR_TYPE_HASH: &str = "talos.attr.type_hash";
 const MESSAGE_ENCODING: &str = "talos.abi";
 const RECORDING_METADATA_NAME: &str = "talos.recording";
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
+const PLAY_INTERRUPT_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Chunk compression algorithm used by `talos record`.
 #[non_exhaustive]
@@ -345,9 +346,15 @@ pub fn play(file: &Path, rate: f64) -> Result<()> {
         let offset_ns = message.log_time.saturating_sub(first);
         let scaled = (offset_ns as f64 / rate) as u64;
         let target = begin + Duration::from_nanos(scaled);
-        let now = Instant::now();
-        if target > now {
-            std::thread::sleep(target - now);
+        while !signals::interrupted() {
+            let remaining = target.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(PLAY_INTERRUPT_INTERVAL));
+        }
+        if signals::interrupted() {
+            break;
         }
 
         publishers

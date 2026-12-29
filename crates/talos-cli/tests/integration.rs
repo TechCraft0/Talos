@@ -466,6 +466,65 @@ fn dynamic_details() -> TypeDetailsRecord {
 }
 
 #[test]
+fn mcap_play_exits_on_sigterm_during_message_gap() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = unique_dir("mcap-interrupt");
+    let file = dir.join("gap.mcap");
+    let topic = format!("/it/mcap/gap-{}", std::process::id());
+    let details = dynamic_details();
+    let mut writer = mcap::Writer::new(fs::File::create(&file)?)?;
+    let channel_id = writer.add_channel(0, &topic, "talos.abi", &details.to_metadata())?;
+    for (sequence, log_time) in [0, 30_000_000_000].into_iter().enumerate() {
+        writer.write_to_known_channel(
+            &mcap::records::MessageHeader {
+                channel_id,
+                sequence: sequence as u32,
+                log_time,
+                publish_time: log_time,
+            },
+            &[0; 128],
+        )?;
+    }
+    writer.finish()?;
+    drop(writer);
+
+    let node = observe::create_node("it-mcap-interrupt")?;
+    let _topic_owner = RawPublisher::open_or_create(&node, &topic, &details, None, None)?;
+    let subscriber = RawSubscriber::open_with_buffer(&node, &topic, &details, 2)?;
+    let mut player = Command::new(TALOS)
+        .arg("play")
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let started = wait_until(Duration::from_secs(5), || {
+        subscriber.receive().is_ok_and(|sample| sample.is_some())
+    });
+    // Ensure SIGTERM arrives while the player is waiting for the second frame.
+    std::thread::sleep(Duration::from_millis(100));
+    kill(player.id() as i32, libc::SIGTERM);
+    let exited = wait_with_timeout(&mut player, Duration::from_secs(2));
+    let output = player.wait_with_output()?;
+    fs::remove_dir_all(dir)?;
+    assert!(started, "talos play did not publish the first frame");
+    assert!(exited?, "talos play did not stop during the message gap");
+    assert!(
+        output.status.success(),
+        "talos play exited with {}",
+        output.status
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("replayed 1 messages"),
+        "unexpected playback output: {:?}",
+        output.stdout
+    );
+    assert!(
+        subscriber.receive()?.is_none(),
+        "received frame after SIGTERM"
+    );
+    Ok(())
+}
+
+#[test]
 fn hz_reports_rate_for_active_topic() -> Result<()> {
     let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let nanos = std::time::SystemTime::now()
