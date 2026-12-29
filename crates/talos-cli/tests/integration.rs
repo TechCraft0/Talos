@@ -136,6 +136,56 @@ restart = "never"
 }
 
 #[test]
+fn supervisor_stops_term_resistant_group_member_after_leader_exits() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let dir = unique_dir("shutdown-group");
+        let helper_pid = dir.join("helper.pid");
+        write(
+            &dir.join("topology.toml"),
+            &format!(
+                r#"
+[[node]]
+name = "worker"
+command = ["/bin/sh", "-c", "(trap '' TERM; exec /bin/sh -c 'echo $$ > {helper}; exec sleep 1000') & wait"]
+restart = "never"
+"#,
+                helper = helper_pid.display(),
+            ),
+        );
+        write(&dir.join("profile.toml"), "topology = \"topology.toml\"\n");
+        let mut supervisor = Command::new(TALOS)
+            .arg("up")
+            .arg(dir.join("profile.toml"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let started = wait_until(Duration::from_secs(5), || read_pid(&helper_pid).is_some());
+        kill(supervisor.id() as i32, signal);
+        let exited = wait_with_timeout(&mut supervisor, Duration::from_secs(5));
+        let stopped = read_pid(&helper_pid).is_some_and(|pid| {
+            let stopped = wait_until(Duration::from_secs(1), || {
+                fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                    // A killed orphan may remain a zombie until its new parent reaps it.
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, tail)| tail.starts_with("Z "))
+                })
+            });
+            if !stopped {
+                kill(pid, libc::SIGKILL);
+            }
+            stopped
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert!(started, "helper did not start for shutdown signal {signal}");
+        exited?;
+        assert!(supervisor.wait()?.success());
+        assert!(stopped, "helper survived shutdown signal {signal}");
+    }
+    Ok(())
+}
+
+#[test]
 fn orphan_shm_is_reclaimed_on_next_start() -> Result<()> {
     let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let dir = unique_dir("shm");

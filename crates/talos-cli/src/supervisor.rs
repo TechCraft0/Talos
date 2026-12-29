@@ -1,9 +1,8 @@
 //! Declarative process supervisor behind `talos up`.
 //!
-//! Every node runs in its own session/process group and carries
-//! `PR_SET_PDEATHSIG(SIGKILL)`, so a `kill -9` of the supervisor is cascaded by
-//! the kernel and leaves no orphan behind. Graceful shutdown terminates whole
-//! process groups.
+//! Every node runs in its own session and process group. The supervisor sets
+//! `PR_SET_PDEATHSIG(SIGKILL)` on each direct child. Graceful shutdown signals
+//! whole process groups.
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -105,10 +104,15 @@ impl Supervisor {
             let mut alive = false;
             for node in &mut self.nodes {
                 if let Some(child) = node.child.as_mut() {
-                    match child.try_wait() {
-                        Ok(Some(_)) => node.child = None,
-                        Ok(None) => alive = true,
-                        Err(_) => node.child = None,
+                    let pid = child.id() as libc::pid_t;
+                    let leader_running = !matches!(child.try_wait(), Ok(Some(_)));
+                    // The leader can exit on SIGTERM while helpers in its group are still alive.
+                    // SAFETY: signal 0 checks whether the process group still exists.
+                    let group_running = unsafe { libc::kill(-pid, 0) == 0 };
+                    if leader_running || group_running {
+                        alive = true;
+                    } else {
+                        node.child = None;
                     }
                 }
             }
@@ -124,7 +128,9 @@ impl Supervisor {
                 // SAFETY: best-effort SIGKILL of the remaining process group.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
+                    if matches!(child.try_wait(), Ok(None)) {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
                 }
                 let _ = child.wait();
             }
