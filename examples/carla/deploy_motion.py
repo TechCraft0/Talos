@@ -20,8 +20,23 @@ class DeployMotion:
         self.control = LqrPid()
         self.vru_yield=VruYield()
         self.yield_ids=()
+        self.blocked_until = -np.inf
         self.last = None
         self.history = {}
+
+    def vehicle_hold(self,t,tracks,route):
+        # At low speed a stopped vehicle overlapping the intended lane
+        # takes priority over steering around a transient gap in the mask.
+        for obj in tracks:
+            if str(obj.label) not in {"2","5","7","car","truck","bus"}:
+                continue
+            if not 0.5 < obj.x <= 9.5 or abs(obj.vx) > .6:
+                continue
+            center = float(np.interp(obj.x,route[:,0],route[:,1])) if route is not None and len(route) else 0.
+            if abs(obj.y-center) < 1.95:
+                self.blocked_until=t+.55
+                break
+        return t <= self.blocked_until
 
     def step(self,t,speed,observations,corridors,occupancy=None,ego_delta=(0.,0.,0.),
              grid_origin=(0.,0.),grid_resolution=.25,external_tracks=None,route=None,speed_cap=None):
@@ -53,6 +68,9 @@ class DeployMotion:
             from dataclasses import replace
             plan=replace(plan,speed=min(plan.speed,speed_cap))
         yielding,self.yield_ids=self.vru_yield.check(t,speed,plan.path,tracks,forecasts)
+        if self.vehicle_hold(t,tracks,route):
+            from dataclasses import replace
+            plan=replace(plan,speed=0.,status="vehicle_hold")
         if yielding:
             from dataclasses import replace
             plan=replace(plan,speed=0.,status="vru_yield")
