@@ -24,7 +24,7 @@ class DeployMotion:
         self.last = None
         self.history = {}
 
-    def vehicle_hold(self,t,tracks,route):
+    def vehicle_hold(self,t,tracks,route,points):
         # At low speed a stopped vehicle overlapping the intended lane
         # takes priority over steering around a transient gap in the mask.
         for obj in tracks:
@@ -33,7 +33,10 @@ class DeployMotion:
             if not 0.5 < obj.x <= 9.5 or abs(obj.vx) > .6:
                 continue
             center = float(np.interp(obj.x,route[:,0],route[:,1])) if route is not None and len(route) else 0.
-            if abs(obj.y-center) < 1.95:
+            # A roadside detection can overlap the projected route at a
+            # bend. Require matching range returns inside the ego sweep.
+            if abs(obj.y-center) < 1.95 and any(
+                    abs(x-obj.x)<1.5 and abs(y)<1.4 for x,y in points):
                 self.blocked_until=t+.55
                 break
         return t <= self.blocked_until
@@ -68,7 +71,7 @@ class DeployMotion:
             from dataclasses import replace
             plan=replace(plan,speed=min(plan.speed,speed_cap))
         yielding,self.yield_ids=self.vru_yield.check(t,speed,plan.path,tracks,forecasts)
-        if self.vehicle_hold(t,tracks,route):
+        if self.vehicle_hold(t,tracks,route,points):
             from dataclasses import replace
             plan=replace(plan,speed=0.,status="vehicle_hold")
         if yielding:
